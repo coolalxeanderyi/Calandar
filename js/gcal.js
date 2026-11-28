@@ -426,8 +426,10 @@ export async function run() {
     lastSynced = hash;
     retryDelay = 0;
     heldSig = '';
-    store.saveSettings({ gcalHash: hash, gcalAt: Date.now() });
-    setState({ phase: 'synced', message: '' });
+    const at = Date.now();
+    store.saveSettings({ gcalHash: hash, gcalAt: at });
+    // 設定要等雲端回傳才會更新，這裡先記住時間，「上次同步」才不會閃一下「還沒同步過」
+    setState({ phase: 'synced', message: '', at });
     return { changed, total: desired.length };
   } catch (err) {
     if (viaBridge) {

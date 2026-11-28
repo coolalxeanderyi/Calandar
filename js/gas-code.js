@@ -3,10 +3,14 @@
 // 程式刻意寫得很單純：要放進日曆的行程內容都由網站算好，這裡只負責讀寫 Google 日曆，
 // 這樣網站更新時，大部分情況都不用請使用者重新貼程式。
 // 真的要改這裡的程式時，把 SCRIPT_VERSION 加一，設定裡會提醒使用者更新。
-export const SCRIPT_VERSION = 3;
+import { BOT_SOURCE } from './linebot-bundle.js';
 
+export const SCRIPT_VERSION = 4;
+
+// 第 4 版起有 LINE 機器人：它的大腦（js/linebot.js 打包好的）接在程式碼最後面
 export function scriptCode(key) {
-  return TEMPLATE.replace('__PLANNER_KEY__', key).replace('__VERSION__', String(SCRIPT_VERSION));
+  const head = TEMPLATE.replace('__PLANNER_KEY__', key).replace('__VERSION__', String(SCRIPT_VERSION));
+  return `${head}\n// ---------- LINE 機器人的大腦（自動產生，跟計劃版網站用同一套解析，不用看懂） ----------\nvar matchMedia = function () { return { matches: false, addEventListener: function () {}, removeEventListener: function () {} }; };\n${BOT_SOURCE}\n`;
 }
 
 const TEMPLATE = String.raw`/**
@@ -17,6 +21,7 @@ const TEMPLATE = String.raw`/**
  *   - 你 Google 日曆裡的行程，會顯示在計劃版的行事曆和「今天」（只會讀，不會改）
  *     你在 Google 日曆新增、修改或刪掉行程，計劃版開著的時候大約 30 秒內就會跟著更新
  *   - 每天把計劃版的資料備份一份到你的 Google 雲端硬碟（「計劃版備份」資料夾，留最近 30 份）
+ *   - LINE 機器人（要另外設定）：在 LINE 傳訊息就能新增任務、記帳、購物清單，也能問「今天要做什麼」
  *
  * 它在你自己的 Google 帳號裡執行，只有知道下面那組密碼的計劃版能使用它。
  * 不要把這段程式、密碼和部署後的網址給別人。
@@ -41,6 +46,8 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  // LINE 傳來的訊息（網址後面有 ?line=密碼）
+  if (e && e.parameter && e.parameter.line) return lineWebhook_(e);
   var req = {};
   try {
     req = JSON.parse(e && e.postData && e.postData.contents ? e.postData.contents : '{}');
@@ -71,6 +78,10 @@ function route_(req) {
   if (req.action === 'changes') return changes_(req);
   if (req.action === 'sync') return sync_(req);
   if (req.action === 'backup') return backup_(req);
+  if (req.action === 'lineSetup') return lineSetup_(req);
+  if (req.action === 'lineStatus') return lineStatus_();
+  if (req.action === 'linePair') return linePair_();
+  if (req.action === 'lineReset') return lineReset_();
   return { ok: false, error: 'bad-action' };
 }
 
@@ -386,5 +397,384 @@ function differs_(want, have) {
     || when_(want.end) !== when_(have.end)
     || wantRem !== haveRem
     || (want.recurrence || []).join('|') !== (have.recurrence || []).join('|');
+}
+
+// ---------- LINE 機器人 ----------
+// 你在 LINE 傳給機器人的話，會在這裡變成計劃版的資料（直接寫進你的 Firebase，網站馬上看得到），
+// 想查的事也在這裡讀你的資料回答你。只有配對過的 LINE 帳號（你自己）能用；
+// LINE 呼叫這裡時，網址後面帶著一組只有這裡知道的密碼（LINE 的設定頁看得到，不要給別人）。
+var LINE_API = 'https://api.line.me/v2/bot';
+var FIRESTORE = 'https://firestore.googleapis.com/v1';
+var SECURE_TOKEN = 'https://securetoken.googleapis.com/v1/token';
+var PAIR_MINUTES = 15;
+
+function prop_(name) {
+  return props_().getProperty(name) || '';
+}
+
+function json_(text) {
+  try {
+    return JSON.parse(text || '{}') || {};
+  } catch (err) {
+    return {};
+  }
+}
+
+function randomKey_(n) {
+  var s = '';
+  while (s.length < n) s += Utilities.getUuid().replace(/-/g, '');
+  return s.slice(0, n);
+}
+
+function lineApi_(method, path, body, token) {
+  var opts = { method: method, muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + (token || prop_('lineToken')) } };
+  if (body) {
+    opts.contentType = 'application/json';
+    opts.payload = JSON.stringify(body);
+  }
+  var res = UrlFetchApp.fetch(LINE_API + path, opts);
+  var code = res.getResponseCode();
+  var data = json_(res.getContentText());
+  return { ok: code >= 200 && code < 300, code: code, body: data, message: data.message || ('HTTP ' + code) };
+}
+
+function lineReply_(replyToken, text, quick) {
+  if (!replyToken) return;
+  var msg = { type: 'text', text: String(text || '').slice(0, 4900) || '…' };
+  if (quick && quick.length) {
+    msg.quickReply = { items: quick.slice(0, 13).map(function (q) {
+      return { type: 'action', action: { type: 'message', label: String(q).slice(0, 20), text: String(q) } };
+    }) };
+  }
+  lineApi_('post', '/message/reply', { replyToken: replyToken, messages: [msg] });
+}
+
+function lineBot_() {
+  return json_(prop_('lineBot'));
+}
+
+function newPair_() {
+  var code = String(Math.floor(100000 + Math.random() * 900000));
+  var pair = { code: code, exp: Date.now() + PAIR_MINUTES * 60 * 1000, tries: 0 };
+  props_().setProperty('linePair', JSON.stringify(pair));
+  return { code: pair.code, exp: pair.exp };
+}
+
+function pair_() {
+  var pair = json_(prop_('linePair'));
+  return pair.code && pair.exp > Date.now() ? pair : null;
+}
+
+// 計劃版的設定頁按「連接」：檢查 LINE 的通行證和 Firebase，產生 LINE 要用的網址密碼和配對碼
+function lineSetup_(req) {
+  var p = props_();
+  var token = String(req.token || '').trim() || prop_('lineToken');
+  if (!token) return { ok: false, error: 'line-token' };
+  var info = lineApi_('get', '/info', null, token);
+  if (!info.ok) return { ok: false, error: 'line-token', message: info.message };
+  var fb = req.firebase || {};
+  if (!fb.projectId || !fb.apiKey || !fb.uid || !fb.refreshToken) return { ok: false, error: 'line-firebase', message: 'missing' };
+  p.setProperties({
+    lineToken: token,
+    lineBot: JSON.stringify({ name: info.body.displayName || '', basicId: info.body.basicId || '', picture: info.body.pictureUrl || '' }),
+    fbProject: String(fb.projectId),
+    fbApiKey: String(fb.apiKey),
+    fbUid: String(fb.uid),
+    fbRefresh: String(fb.refreshToken),
+  });
+  CacheService.getScriptCache().remove('fbIdToken');
+  try {
+    fsGet_('meta/settings');
+  } catch (err) {
+    return { ok: false, error: 'line-firebase', message: message_(err) };
+  }
+  if (!prop_('lineKey')) p.setProperty('lineKey', randomKey_(40));
+  p.deleteProperty('lineError');
+  var status = lineStatus_();
+  if (!status.paired) status.pair = newPair_();
+  return status;
+}
+
+function lineStatus_() {
+  var setup = !!prop_('lineToken');
+  var pair = pair_();
+  return {
+    ok: true,
+    setup: setup,
+    lineKey: setup ? prop_('lineKey') : '',
+    bot: setup ? lineBot_() : null,
+    paired: !!prop_('lineUser'),
+    userName: prop_('lineUserName'),
+    pair: pair ? { code: pair.code, exp: pair.exp } : null,
+    lastAt: Number(prop_('lineLastAt')) || 0,
+    lastError: prop_('lineError'),
+  };
+}
+
+function linePair_() {
+  if (!prop_('lineToken')) return { ok: false, error: 'line-token' };
+  return { ok: true, pair: newPair_() };
+}
+
+function lineReset_() {
+  var p = props_();
+  ['lineToken', 'lineBot', 'lineKey', 'lineUser', 'lineUserName', 'linePair', 'lineState', 'lineError', 'lineLastAt', 'fbProject', 'fbApiKey', 'fbUid', 'fbRefresh'].forEach(function (k) {
+    p.deleteProperty(k);
+  });
+  CacheService.getScriptCache().remove('fbIdToken');
+  return { ok: true };
+}
+
+function lineWebhook_(e) {
+  var key = prop_('lineKey');
+  if (!key || String(e.parameter.line) !== key) return ContentService.createTextOutput('');
+  var body = json_(e.postData && e.postData.contents);
+  var events = body.events || [];
+  for (var i = 0; i < events.length; i++) {
+    try {
+      lineEvent_(events[i]);
+    } catch (err) {
+      props_().setProperty('lineError', message_(err).slice(0, 300));
+    }
+  }
+  return ContentService.createTextOutput('ok');
+}
+
+function lineEvent_(ev) {
+  if (!ev || !ev.source || ev.source.type !== 'user') return; // 群組、聊天室不回
+  if (ev.deliveryContext && ev.deliveryContext.isRedelivery) return;
+  var cache = CacheService.getScriptCache();
+  if (ev.webhookEventId) {
+    if (cache.get('ev:' + ev.webhookEventId)) return; // 同一則訊息只處理一次
+    cache.put('ev:' + ev.webhookEventId, '1', 600);
+  }
+  var user = ev.source.userId;
+  var owner = prop_('lineUser');
+  if (ev.type === 'follow') {
+    lineReply_(ev.replyToken, owner === user ? '歡迎回來！傳「說明」看看我會做什麼。' : '嗨！我是你的外接大腦小幫手 🗓️\n要先配對：到計劃版的「設定 → LINE 機器人」，把 6 位數的配對碼傳給我。');
+    return;
+  }
+  if (ev.type !== 'message' || !ev.message) return;
+  var text = ev.message.type === 'text' ? String(ev.message.text || '') : '';
+  if (owner !== user) {
+    linePairing_(ev, user, text);
+    return;
+  }
+  if (ev.message.type !== 'text') {
+    lineReply_(ev.replyToken, '我現在只看得懂文字喔。傳「說明」看看可以做什麼。');
+    return;
+  }
+  lineApi_('post', '/chat/loading/start', { chatId: user, loadingSeconds: 10 });
+  var out;
+  try {
+    out = botHandle_(text);
+    props_().deleteProperty('lineError');
+  } catch (err) {
+    var msg = message_(err);
+    props_().setProperty('lineError', msg.slice(0, 300));
+    out = { reply: /firebase-auth/.test(msg)
+      ? '連不上計劃版的資料（登入過期了）。請打開計劃版 → 設定 → LINE 機器人，按「重新連接」。'
+      : '剛剛出了點問題，這次沒有存到：' + msg.slice(0, 120), quick: [] };
+  }
+  props_().setProperty('lineLastAt', String(Date.now()));
+  lineReply_(ev.replyToken, out.reply, out.quick);
+}
+
+function linePairing_(ev, user, text) {
+  var pair = pair_();
+  var code = text.replace(/[０-９]/g, function (d) { return String.fromCharCode(d.charCodeAt(0) - 0xfee0); }).replace(/\s/g, '');
+  if (pair && code === pair.code) {
+    var p = props_();
+    p.setProperty('lineUser', user);
+    var prof = lineApi_('get', '/profile/' + encodeURIComponent(user));
+    p.setProperty('lineUserName', prof.ok ? String(prof.body.displayName || '') : '');
+    p.deleteProperty('linePair');
+    p.deleteProperty('lineState');
+    lineReply_(ev.replyToken, '配對好了！🎉 之後傳給我的東西都會存進你的計劃版。\n\n' + PlannerBot.HELP, ['今天', '說明']);
+    return;
+  }
+  if (pair && /^\d{6}$/.test(code)) {
+    pair.tries = (pair.tries || 0) + 1;
+    if (pair.tries >= 5) props_().deleteProperty('linePair'); // 猜太多次：這組作廢，請重新產生
+    else props_().setProperty('linePair', JSON.stringify(pair));
+    lineReply_(ev.replyToken, pair.tries >= 5 ? '配對碼錯太多次了，請在計劃版重新產生一組。' : '配對碼不對，請再看一次計劃版上的 6 位數字。');
+    return;
+  }
+  lineReply_(ev.replyToken, prop_('lineUser')
+    ? '這是私人的機器人，只回覆主人喔。'
+    : '還沒配對：到計劃版的「設定 → LINE 機器人」，按「產生配對碼」，再把 6 位數字傳給我。');
+}
+
+// 看懂一句話（PlannerBot 在程式碼最後面），需要的資料從 Firebase 讀，要存的一次寫進去
+function botHandle_(text) {
+  var settings = fsGet_('meta/settings') || {};
+  var zone = String(settings.timeZone || '') || Session.getScriptTimeZone();
+  try {
+    Utilities.formatDate(new Date(), zone, 'yyyy');
+  } catch (err) {
+    zone = Session.getScriptTimeZone();
+  }
+  var state = json_(prop_('lineState'));
+  var out = PlannerBot.handle(text, {
+    today: Utilities.formatDate(new Date(), zone, 'yyyy-MM-dd'),
+    now: Date.now(),
+    settings: settings,
+    state: state,
+    load: function (col) { return fsList_(col); },
+    events: function (from, to) { return botEvents_(from, to, zone, settings); },
+    newId: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
+  });
+  if (out.writes && out.writes.length) fsCommit_(out.writes);
+  var saved = JSON.stringify(out.state || {});
+  if (saved.length > 8000) saved = JSON.stringify({ list: (out.state && out.state.list || []).slice(0, 30) });
+  props_().setProperty('lineState', saved);
+  return out;
+}
+
+// Google 日曆的行程（計劃版設定裡選的那些日曆）：給「今天」「這週」用
+function botEvents_(from, to, zone, settings) {
+  var start = Utilities.parseDate(from + ' 00:00:00', zone, 'yyyy-MM-dd HH:mm:ss');
+  var end = Utilities.parseDate(to + ' 23:59:59', zone, 'yyyy-MM-dd HH:mm:ss');
+  var req = { from: start.toISOString(), to: end.toISOString(), timeZone: zone };
+  if (settings.gsPick && settings.gsCals && settings.gsCals.length) req.calendars = settings.gsCals;
+  var res = listEvents_(req);
+  if (!res.ok) return [];
+  return res.events.map(function (e) {
+    if (e.allDay) return { date: String(e.start).slice(0, 10) < from ? from : String(e.start).slice(0, 10), time: '', end: '', allDay: true, title: e.title };
+    var s = new Date(e.start);
+    var f = new Date(e.end);
+    var day = Utilities.formatDate(s, zone, 'yyyy-MM-dd');
+    var endDay = Utilities.formatDate(f, zone, 'yyyy-MM-dd');
+    return {
+      date: day < from ? from : day,
+      time: Utilities.formatDate(s, zone, 'HH:mm'),
+      end: endDay === day ? Utilities.formatDate(f, zone, 'HH:mm') : '',
+      allDay: false,
+      title: e.title,
+    };
+  }).sort(function (a, b) { return (a.date + a.time) < (b.date + b.time) ? -1 : 1; });
+}
+
+// ---------- 讀寫 Firebase（用你在計劃版登入的帳號，規則跟網站一樣） ----------
+function fsToken_() {
+  var cache = CacheService.getScriptCache();
+  var hit = cache.get('fbIdToken');
+  if (hit) return hit;
+  var res = UrlFetchApp.fetch(SECURE_TOKEN + '?key=' + encodeURIComponent(prop_('fbApiKey')), {
+    method: 'post',
+    contentType: 'application/x-www-form-urlencoded',
+    payload: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(prop_('fbRefresh')),
+    muteHttpExceptions: true,
+  });
+  var body = json_(res.getContentText());
+  if (res.getResponseCode() !== 200 || !body.id_token) {
+    throw new Error('firebase-auth：' + (body.error && body.error.message ? body.error.message : res.getResponseCode()));
+  }
+  if (body.refresh_token && body.refresh_token !== prop_('fbRefresh')) props_().setProperty('fbRefresh', body.refresh_token);
+  cache.put('fbIdToken', body.id_token, 50 * 60);
+  return body.id_token;
+}
+
+function fsDocName_(path) {
+  return 'projects/' + prop_('fbProject') + '/databases/(default)/documents/users/' + prop_('fbUid') + '/' + path;
+}
+
+function fsFetch_(method, url, payload) {
+  var opts = { method: method, muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + fsToken_() } };
+  if (payload) {
+    opts.contentType = 'application/json';
+    opts.payload = JSON.stringify(payload);
+  }
+  var res = UrlFetchApp.fetch(url, opts);
+  var code = res.getResponseCode();
+  var body = json_(res.getContentText());
+  if (code === 401) CacheService.getScriptCache().remove('fbIdToken');
+  return { code: code, body: body };
+}
+
+function fsError_(res) {
+  var e = res.body && res.body.error ? res.body.error : {};
+  return new Error('Firebase ' + res.code + (e.status ? ' ' + e.status : '') + (e.message ? '：' + e.message : ''));
+}
+
+function fsGet_(path) {
+  var res = fsFetch_('get', FIRESTORE + '/' + fsDocName_(path));
+  if (res.code === 404) return null;
+  if (res.code !== 200) throw fsError_(res);
+  return fromFields_(res.body.fields || {});
+}
+
+function fsList_(col) {
+  var out = [];
+  var pageToken = '';
+  do {
+    var url = FIRESTORE + '/' + fsDocName_(col) + '?pageSize=300' + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+    var res = fsFetch_('get', url);
+    if (res.code !== 200) throw fsError_(res);
+    var docs = res.body.documents || [];
+    for (var i = 0; i < docs.length; i++) {
+      var d = fromFields_(docs[i].fields || {});
+      d.id = String(docs[i].name).split('/').pop();
+      out.push(d);
+    }
+    pageToken = res.body.nextPageToken || '';
+  } while (pageToken && out.length < 5000);
+  return out;
+}
+
+function fsCommit_(writes) {
+  var list = writes.map(function (w) {
+    if (w.op === 'delete') return { delete: fsDocName_(w.col + '/' + w.id) };
+    if (w.op === 'settings') {
+      return { update: { name: fsDocName_('meta/settings'), fields: toFields_(w.data) }, updateMask: { fieldPaths: Object.keys(w.data) } };
+    }
+    var write = { update: { name: fsDocName_(w.col + '/' + w.id), fields: toFields_(w.data) } };
+    if (w.op === 'update') {
+      write.updateMask = { fieldPaths: Object.keys(w.data) };
+      write.currentDocument = { exists: true }; // 網站上已經刪掉的，不要又被變回來
+    }
+    return write;
+  });
+  var res = fsFetch_('post', FIRESTORE + '/projects/' + prop_('fbProject') + '/databases/(default)/documents:commit', { writes: list });
+  if (res.code !== 200) throw fsError_(res);
+}
+
+function toValue_(v) {
+  if (v === null || v === undefined) return { nullValue: null };
+  if (typeof v === 'boolean') return { booleanValue: v };
+  if (typeof v === 'number') return Math.floor(v) === v && Math.abs(v) < 9e15 ? { integerValue: String(v) } : { doubleValue: v };
+  if (typeof v === 'string') return { stringValue: v };
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(toValue_) } };
+  if (typeof v === 'object') return { mapValue: { fields: toFields_(v) } };
+  return { nullValue: null };
+}
+
+function toFields_(o) {
+  var out = {};
+  Object.keys(o || {}).forEach(function (k) {
+    if (o[k] !== undefined) out[k] = toValue_(o[k]);
+  });
+  return out;
+}
+
+function fromValue_(v) {
+  if (!v) return null;
+  if ('stringValue' in v) return v.stringValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('nullValue' in v) return null;
+  if ('timestampValue' in v) return Date.parse(v.timestampValue);
+  if ('arrayValue' in v) return (v.arrayValue.values || []).map(fromValue_);
+  if ('mapValue' in v) return fromFields_(v.mapValue.fields || {});
+  return null;
+}
+
+function fromFields_(fields) {
+  var out = {};
+  Object.keys(fields || {}).forEach(function (k) {
+    out[k] = fromValue_(fields[k]);
+  });
+  return out;
 }
 `;

@@ -1746,6 +1746,10 @@ body.is-tl-dragging, body.is-tl-dragging * { cursor: grabbing !important; -webki
 .ib-changes { color: var(--accent-text); font-size: calc(13px * var(--fs)); }
 .ib-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 
+/* 設定 → LINE 機器人 */
+.line-pair { margin: 6px 0 2px; font-size: calc(34px * var(--fs)); letter-spacing: 0.12em; font-variant-numeric: tabular-nums; color: var(--accent-text); }
+.line-help summary { cursor: pointer; color: var(--ink-2); }
+.line-help-text { margin: 8px 0 0; padding: 12px 14px; border-radius: 16px; background: var(--wash); font: inherit; font-size: calc(13.5px * var(--fs)); line-height: 1.7; white-space: pre-wrap; color: var(--ink-2); }
 .fm { display: flex; flex-direction: column; gap: 14px; }
 .fm-hello { display: flex; align-items: flex-start; gap: 12px; }
 .fm-hello p { margin: 4px 0 0; color: var(--ink-2); }

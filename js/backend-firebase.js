@@ -44,6 +44,11 @@ export async function createFirebase(config, { emulators = false } = {}) {
         return fb.signInWithPopup(auth, provider);
       },
       signOut: () => fb.signOut(auth),
+      // 給 LINE 機器人（你的 Apps Script）用：它拿這個換通行證，用你的身分讀寫你的資料，規則跟網站一樣
+      lineCredentials() {
+        const user = auth.currentUser;
+        return user && user.refreshToken ? { uid: user.uid, refreshToken: user.refreshToken } : null;
+      },
       // 跟 Google 要一張可以管理日曆的通行證（會開一個小視窗，第一次需要按「允許」）
       async requestCalendarToken(scope) {
         if (emulators && window.__plannerEmulator?.calendarToken) return window.__plannerEmulator.calendarToken;

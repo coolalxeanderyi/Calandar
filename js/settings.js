@@ -12,6 +12,7 @@ import {
   bridgeOn, pingBridge, refreshInfo, checkScriptUrl, newKey, externalState, pickerCalendars, onExternalChange, reloadExternal,
 } from './gsync.js';
 import { scriptCode, SCRIPT_VERSION } from './gas-code.js';
+import { lineSection, bindLine, repaintLine, needsLineUpdate } from './lineui.js';
 import { backupNow, backupState, onBackupChange, BACKUP_VERSION, CHANGES_VERSION } from './gsync.js';
 import { allTags, tagVar, colorName, ensureTags, renameTag, cycleTagColor, deleteTag, MAX_TAGS } from './tags.js';
 import { FONT_SIZES, fontScale, setFontScale } from './fontsize.js';
@@ -36,6 +37,7 @@ export function openSettings(env, { focus } = {}) {
   let stopGcal = () => {};
   let stopStore = () => {};
   let stopExternal = () => {};
+  let stopLine = () => {};
   let stopBackup = () => {};
 
   openModal({
@@ -70,6 +72,7 @@ export function openSettings(env, { focus } = {}) {
       <section class="settings-sec" aria-labelledby="st-tags" data-tags-sec>${tagsSection()}</section>
       <section class="settings-sec" aria-labelledby="st-tpl" data-tpl-sec>${templatesSection()}</section>
       <section class="settings-sec" aria-labelledby="st-gcal" data-gcal-sec>${gcalSection(env)}</section>
+      <section class="settings-sec" aria-labelledby="st-line" data-line-sec>${lineSection(env)}</section>
       <section class="settings-sec" aria-labelledby="st-iphone">${iphoneSection()}</section>
       <section class="settings-sec" aria-labelledby="st-backup">
         <h3 class="sub-title" id="st-backup">備份</h3>
@@ -132,12 +135,14 @@ export function openSettings(env, { focus } = {}) {
       const refreshAll = () => {
         refreshGcal();
         refreshParts();
+        repaintLine();
       };
       stopGcal = onGcalChange(refreshGcal);
       stopStore = store.subscribe(refreshAll);
       stopExternal = onExternalChange(refreshAll);
       stopBackup = onBackupChange(refreshParts);
       if (bridgeOn()) refreshInfo({ force: true }); // 順便更新日曆清單、檢查 Apps Script 的版本
+      stopLine = bindLine(form, env);
 
       if (focus === 'gcal') {
         const sec = form.querySelector('[data-gcal-sec]');
@@ -383,6 +388,7 @@ export function openSettings(env, { focus } = {}) {
       stopStore();
       stopExternal();
       stopBackup();
+      stopLine();
     },
     onSubmit(form) {
       const f = form.elements;
@@ -601,7 +607,7 @@ function statusInfo() {
 }
 
 function lastSyncText() {
-  const at = store.state.settings.gcalAt;
+  const at = Math.max(Number(store.state.settings.gcalAt) || 0, gcalState().at || 0);
   if (!at) return '還沒同步過。';
   const d = new Date(at);
   const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -779,7 +785,7 @@ function bridgeStatus() {
       <ol>
         <li>重新複製程式碼：${copyButtons}</li>
         <li>打開 <a href="https://script.google.com/home" target="_blank" rel="noopener">Apps Script</a>，點「計劃版同步」這個專案，把裡面的程式全部換成剛複製的，按「儲存」💾。</li>
-        <li>在上方的函式選單選 test，按「執行」（Run），照畫面允許權限。新版多了 Google 雲端硬碟的權限，是用來每天備份的，程式只會在「計劃版備份」資料夾裡放備份檔。</li>
+        <li>在上方的函式選單選 test，按「執行」（Run），照畫面允許權限。${needsLineUpdate() ? '這次多了「連接外部服務」的權限，是給 LINE 機器人用的（連到 LINE 和你的計劃版資料）。' : ''}雲端硬碟的權限是用來每天備份的，程式只會在「計劃版備份」資料夾裡放備份檔。</li>
         <li>右上角「部署」→「管理部署作業」（Manage deployments）→ 按鉛筆圖示（編輯）→「版本」選「新版本」（New version）→「部署」。網址不會變，不用重新貼。</li>
       </ol>
       <p class="hint">如果顯示「需要再授權一次」：一樣在函式選單選 test，按「執行」，允許權限就好。</p>

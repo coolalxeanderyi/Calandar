@@ -59,6 +59,7 @@ const root = document.getElementById('app');
 const drafts = new Map();
 let firebase = null;
 let configured = false;
+let apiKey = ''; // Firebase 的公開金鑰：LINE 機器人（Apps Script）用你的登入讀寫資料時要用
 let currentView = null;
 let currentHash = null;
 let headSig = '';
@@ -147,6 +148,7 @@ async function boot() {
   const config = await loadConfig();
   configured = isConfigured(config);
   projectId = configured ? config.projectId : '';
+  apiKey = configured ? config.apiKey : '';
   setFormsEnv({ configured, leaveDemo });
 
   if (localStorage.getItem(MODE_KEY) === 'demo') {
@@ -624,7 +626,12 @@ function editTitle(btn) {
 // ---------- 事件 ----------
 const find = (col, id) => store.state[col].find((d) => d.id === id);
 let projectId = '';
-const env = () => ({ configured, projectId, signOut, leaveDemo, syncCalendar, lookPreview, currentLook });
+// LINE 機器人要用你在這裡的登入（雲端模式才有）
+const lineAuth = () => {
+  const c = firebase?.auth.lineCredentials?.();
+  return c ? { projectId, apiKey, ...c } : null;
+};
+const env = () => ({ configured, projectId, signOut, leaveDemo, syncCalendar, lookPreview, currentLook, lineAuth: store.state.mode === 'cloud' && firebase ? lineAuth : null });
 
 // ---------- Google 日曆 ----------
 const GCAL_AUTH_ERRORS = {
