@@ -83,6 +83,8 @@ export const DEFAULT_SETTINGS = {
   weatherPlace: null,
   // 有時間的任務放進 Google 日曆時用的時區（例如 Asia/Taipei）；空的＝第一次打開時用那台裝置的
   timeZone: '',
+  // 有沒有配對好 LINE 機器人（有的話，換了主題網站才去幫你換 LINE 選單的顏色；通行證不會存在這裡）
+  lineOn: false,
 };
 
 // 重要日子的種類：倒數（一次性）、生日、紀念日（每年）、正數（從那天開始算第幾天）
@@ -387,6 +389,7 @@ export function normalizeSettings(raw = {}) {
     weatherOn: s.weatherOn !== false,
     weatherPlace: place(s.weatherPlace),
     timeZone: zoneName(s.timeZone),
+    lineOn: s.lineOn === true,
   };
 }
 

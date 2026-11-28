@@ -4,15 +4,18 @@
 import { esc } from './utils.js';
 import { icon, toast, confirmDialog } from './ui.js';
 import { store } from './store.js';
-import { bridgeOn, bridgeCall, externalState } from './gsync.js';
-import { HELP } from './linebot.js';
+import { bridgeOn, bridgeCall, externalState, onExternalChange } from './gsync.js';
+import { HELP, MORNING_SHOW, morningConfig } from './linebot.js';
+import { lookKey } from './lineflex.js';
+import { plannerZone } from './zone.js';
 import { menuImage, makePreview, previewFresh, previewUrl } from './linemenu.js';
 
 export const LINE_VERSION = 4;
 export const MENU_VERSION = 5; // 六格選單、一題一題問
+export const MORNING_VERSION = 6; // 圖文卡片、每天的訊息
 const POLL = 4000; // 等配對的時候，多久問一次 Apps Script
 
-const ui = { status: null, loading: false, error: '', busy: false, msg: '', msgTone: '', token: '' };
+const ui = { status: null, loading: false, error: '', busy: false, msg: '', msgTone: '', token: '', mo: null, moDirty: false };
 let poller = 0;
 let paintNow = () => {};
 
@@ -22,12 +25,22 @@ const MESSAGES = {
   'bad-action': 'Apps Script 還是舊版的：請照「Google 日曆」裡「更新 Apps Script」的步驟換成新的程式碼。',
   'bad-image': '選單的圖做不出來，請重新整理網頁再試一次。',
   'line-menu': 'LINE 沒有接受這個選單，請再試一次。',
+  'need-trigger-auth': 'Apps Script 還要一個權限才能每天自動傳：打開 Apps Script，在上方選 test、按「執行」，允許「在你不在時執行」，再回來按一次「儲存」。',
+  'line-quota': '這個月 LINE 免費的 200 則訊息用完了，下個月 1 號會恢復（機器人回覆你的訊息不算，還是可以用）。',
+  'line-push': 'LINE 沒有收下這則訊息，等一下再試一次。',
+  'line-unpaired': '要先配對好 LINE，才能傳訊息給你。',
 };
 const errText = (err) => MESSAGES[err?.code] || err?.message || String(err);
 const oldForMenu = () => {
   const v = externalState().version;
   return !!v && v < MENU_VERSION;
 };
+const oldForMorning = () => {
+  const v = externalState().version;
+  return !!v && v < MORNING_VERSION;
+};
+// 換新版 Apps Script 時，要多允許「在你不在時執行」（每天的訊息用）
+export const needsMorningAuth = oldForMorning;
 
 // 有 LINE 機器人的話，換新版 Apps Script 時要多允許「連接外部服務」
 export const needsLineUpdate = () => {
@@ -111,6 +124,7 @@ function connected(st) {
     <p class="hint">${st.lastAt ? `上次使用：${esc(when(st.lastAt))}` : '還沒傳過訊息，傳「說明」給它試試看。'}</p>
     ${st.lastError ? `<p class="gs-warn" role="status">最近一次出了問題：${esc(st.lastError)}。按「重新連接」通常就好了。</p>` : ''}
     ${menuBlock(st)}
+    ${morningBlock(st)}
     ${msgLine()}
     <details class="line-help"><summary>可以傳什麼給它？</summary><pre class="line-help-text">${esc(HELP)}</pre></details>
     <div class="btn-row">
@@ -129,13 +143,76 @@ function menuBlock(st) {
   const img = previewFresh() ? previewUrl() : '';
   return `<div class="line-menu">
     <h4 class="line-menu-title">LINE 選單</h4>
-    <p class="hint">聊天室下面的六格按鈕：今天行程、明天行程、記帳、新增行程、新增／完成任務、購物清單。顏色跟你現在的主題一樣，換了主題再按一次「更新」就會跟著換。</p>
+    <p class="hint">聊天室下面的六格按鈕：今天行程、明天行程、記帳、新增行程、新增／完成任務、購物清單。顏色跟你的主題一樣，之後換了主題，網站會自動幫你換上新顏色。機器人回的圖文卡片也是同一套顏色（深淺模式選「跟著系統」時，LINE 一律用淺色）。</p>
     <div class="line-menu-frame">${img ? `<img class="line-menu-preview" src="${img}" alt="LINE 選單的樣子">` : '<p class="hint">正在畫選單…</p>'}</div>
     <div class="btn-row">
       <button type="button" class="btn small primary" data-line-menu${ui.busy ? ' disabled' : ''}>${icon('upload')}${st.menu ? '更新 LINE 選單' : '裝上 LINE 選單'}</button>
       ${st.menu ? `<button type="button" class="btn small ghost" data-line-menu-off${ui.busy ? ' disabled' : ''}>拿掉選單</button>` : ''}
     </div>
     ${st.menu && st.menuAt ? `<p class="hint">已經裝上了（${esc(when(st.menuAt))}）。</p>` : ''}
+  </div>`;
+}
+
+// ---------- 每天的訊息 ----------
+const MO_ITEMS = {
+  weather: '天氣',
+  classes: '今天的課',
+  tasks: '今天要做的事，還有逾期的任務',
+  events: 'Google 日曆的行程',
+  dates: '7 天內的生日和重要日子',
+};
+
+// 畫面上正在改、還沒儲存的設定
+function moDraft() {
+  if (!ui.mo || !ui.moDirty) ui.mo = morningConfig(ui.status?.morning || {});
+  return ui.mo;
+}
+
+// 那個時區現在的日期和幾點
+function zoneNow(zone) {
+  try {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map((x) => [x.type, x.value]));
+    return { day: `${parts.year}-${parts.month}-${parts.day}`, hm: `${parts.hour}:${parts.minute}` };
+  } catch {
+    return null;
+  }
+}
+
+function morningStatus(saved) {
+  if (!saved || !saved.on) return '<p class="hint">還沒打開。打開之後，每天到了你設定的時間就會收到。</p>';
+  const out = [];
+  if (saved.trigger === null) out.push('<p class="gs-warn" role="status">還沒允許「在你不在時執行」，所以不會自動傳：打開 Apps Script，在上方選 test、按「執行」，允許權限之後，再回來按一次「儲存」。</p>');
+  else if (saved.trigger === false) out.push('<p class="gs-warn" role="status">每天的訊息停下來了（Apps Script 裡的觸發條件不見了）：按一次「儲存」就會重新開始。</p>');
+  const now = zoneNow(saved.zone || plannerZone(store.state.settings));
+  if (now && saved.trigger !== null) {
+    const tomorrow = saved.day === now.day || now.hm >= saved.time;
+    out.push(`<p class="hint">下一則：${tomorrow ? '明天' : '今天'} ${esc(saved.time.replace(/^0/, ''))}${saved.lastAt ? `，上次傳送：${esc(when(saved.lastAt))}` : ''}</p>`);
+  }
+  if (saved.lastError) out.push(`<p class="gs-warn" role="status">最近一次的問題：${esc(saved.lastError)}</p>`);
+  return out.join('');
+}
+
+function morningBlock(st) {
+  if (oldForMorning()) {
+    return `<div class="line-menu line-morning"><h4 class="line-menu-title">每天的訊息</h4>
+      <p class="gs-warn" role="status">要每天自動收到訊息，還有圖文卡片，先把 Apps Script 換成第 ${MORNING_VERSION} 版：照上面「Google 日曆」裡「更新 Apps Script」的步驟換成新的程式碼，按 test 執行時，允許「在你不在時執行」的權限。</p></div>`;
+  }
+  const m = moDraft();
+  const place = store.state.settings.weatherPlace;
+  const label = (k) => (k === 'weather' ? `天氣（${place ? esc(place.name) : '要先在上面的「天氣」選地點'}）` : MO_ITEMS[k]);
+  const items = MORNING_SHOW.map((k) => `<label class="gs-toggle"><input type="checkbox" data-mo-show="${k}"${m.show[k] ? ' checked' : ''}><span>${label(k)}</span></label>${k === 'classes'
+    ? `<label class="gs-toggle line-mo-sub"><input type="checkbox" data-mo-weekend${m.weekendClasses ? ' checked' : ''}><span>週六、週日也放課表</span></label>` : ''}`).join('');
+  return `<div class="line-menu line-morning">
+    <h4 class="line-menu-title">每天的訊息</h4>
+    <label class="gs-toggle"><input type="checkbox" data-mo-on${m.on ? ' checked' : ''}><span>每天傳一則訊息到我的 LINE：問候、天氣和今天的安排</span></label>
+    <div class="field line-mo-time"><label for="line-mo-time">幾點傳</label><input type="time" id="line-mo-time" data-mo-time value="${esc(m.time)}" required></div>
+    <fieldset class="field"><legend>要放哪些內容</legend><div class="gs-cal-list">${items}</div></fieldset>
+    <p class="hint">時間到之後 5 分鐘內會傳到；設在晚上 6 點以後，會改傳明天的安排。一天 1 則，一個月大約 30 則，在 LINE 每月免費的 200 則以內。</p>
+    <div class="btn-row">
+      <button type="button" class="btn small primary" data-mo-save${ui.busy ? ' disabled' : ''}>${icon('check')}${ui.moDirty ? '儲存' : '已儲存'}</button>
+      <button type="button" class="btn small" data-mo-test${ui.busy ? ' disabled' : ''}>現在傳一則試試看</button>
+    </div>
+    ${morningStatus(st.morning)}
   </div>`;
 }
 
@@ -159,11 +236,18 @@ export function lineSection(env) {
   return `<h3 class="sub-title" id="st-line">LINE 機器人</h3><div data-line-body>${body(env)}</div>`;
 }
 
+// 記下有沒有配對好（存在設定裡，每台裝置都知道要不要幫你換 LINE 選單的顏色）
+function markLine(st) {
+  const on = !!(st && st.setup && st.paired);
+  if (st && store.state.settings.lineOn !== on && store.state.status === 'ready') store.saveSettings({ lineOn: on });
+}
+
 async function refresh() {
   if (ui.loading || !bridgeOn() || needsLineUpdate()) return;
   ui.loading = true;
   try {
     ui.status = await bridgeCall('lineStatus', {}, { timeout: 30_000 });
+    markLine(ui.status);
     ui.error = '';
   } catch (err) {
     if (!ui.status) ui.error = errText(err);
@@ -215,6 +299,21 @@ export function bindLine(form, env) {
   sec.addEventListener('input', (e) => {
     if (e.target.matches('[data-line-token]')) ui.token = e.target.value;
   });
+  // 每天的訊息：改了就記在畫面上，按「儲存」才送到 Apps Script
+  sec.addEventListener('change', (e) => {
+    const t = e.target;
+    if (!t.matches('[data-mo-on], [data-mo-show], [data-mo-weekend], [data-mo-time]')) return;
+    const m = moDraft();
+    ui.mo = {
+      ...m,
+      on: t.matches('[data-mo-on]') ? t.checked : m.on,
+      time: t.matches('[data-mo-time]') && /^\d\d:\d\d$/.test(t.value) ? t.value : m.time,
+      weekendClasses: t.matches('[data-mo-weekend]') ? t.checked : m.weekendClasses,
+      show: t.matches('[data-mo-show]') ? { ...m.show, [t.dataset.moShow]: t.checked } : m.show,
+    };
+    ui.moDirty = true;
+    paintNow();
+  });
   sec.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.target.matches('[data-line-token]')) {
       e.preventDefault();
@@ -249,11 +348,29 @@ export function bindLine(form, env) {
         const r = await bridgeCall('linePair', {}, { timeout: 30_000 });
         ui.status = { ...ui.status, pair: r.pair };
       });
+    } else if (t.matches('[data-mo-save]')) {
+      e.preventDefault();
+      await run(t, async () => {
+        const morning = { ...moDraft(), zone: plannerZone(store.state.settings) };
+        ui.status = await bridgeCall('lineMorning', { morning }, { timeout: 30_000 });
+        ui.moDirty = false;
+        ui.mo = null;
+        ui.msg = morning.on ? `已儲存：每天 ${morning.time.replace(/^0/, '')} 會傳到你的 LINE。` : '已經關掉每天的訊息。';
+        ui.msgTone = '';
+      });
+    } else if (t.matches('[data-mo-test]')) {
+      e.preventDefault();
+      await run(t, async () => {
+        const morning = { ...moDraft(), on: true, zone: plannerZone(store.state.settings) };
+        ui.status = await bridgeCall('lineMorningTest', { morning }, { timeout: 60_000 });
+        ui.msg = `傳出去了！打開 LINE 看看（試傳的這則也算在每月免費的 200 則裡）。${ui.moDirty ? '畫面上的設定還沒儲存，記得按「儲存」。' : ''}`;
+        ui.msgTone = '';
+      });
     } else if (t.matches('[data-line-menu]')) {
       e.preventDefault();
       await run(t, async () => {
         const image = await menuImage();
-        ui.status = await bridgeCall('lineMenu', { image }, { timeout: 90_000 });
+        ui.status = await bridgeCall('lineMenu', { image, look: lookKey(store.state.settings) }, { timeout: 90_000 });
         ui.msg = '選單裝好了！打開 LINE 的聊天室，下面就看得到（沒看到的話，關掉聊天室再打開一次）。';
         ui.msgTone = '';
       });
@@ -271,6 +388,7 @@ export function bindLine(form, env) {
       await run(t, async () => {
         await bridgeCall('lineReset', {}, { timeout: 30_000 });
         ui.status = { setup: false, paired: false };
+        markLine(ui.status);
         ui.token = '';
         toast('已中斷 LINE 機器人。LINE Developers 裡的 Webhook 也可以關掉');
       });
@@ -282,7 +400,105 @@ export function bindLine(form, env) {
   return () => {
     stopPolling();
     paintNow = () => {};
+    // 關掉設定視窗：沒存的每天的訊息就不要了（按「儲存設定」的話，上面已經先存了）
+    ui.mo = null;
+    ui.moDirty = false;
   };
+}
+
+// 設定視窗按「儲存設定」時，每天的訊息改了還沒按自己的「儲存」，就一起存
+export async function saveLinePending() {
+  if (!ui.moDirty || !ui.mo || ui.busy || !bridgeOn()) return;
+  const morning = { ...ui.mo, zone: plannerZone(store.state.settings) };
+  try {
+    ui.status = await bridgeCall('lineMorning', { morning }, { timeout: 30_000 });
+    ui.moDirty = false;
+    ui.mo = null;
+    toast(morning.on ? `每天的訊息也存好了：每天 ${morning.time.replace(/^0/, '')} 傳到 LINE` : '每天的訊息也存好了：已經關掉');
+  } catch (err) {
+    toast(`每天的訊息沒有存到：${errText(err)}`, { tone: 'error' });
+  }
+}
+
+// ---------- 換了主題，LINE 的選單也自動換顏色；時區變了，每天的訊息也跟著換 ----------
+// 有用 LINE 機器人的話才會去問 Apps Script；這台裝置記得上次對過的結果，沒變就不會再問
+const SYNC_KEY = 'planner.line.synced';
+let syncTimer = 0;
+let syncBusy = false;
+const syncWant = () => {
+  const s = store.state.settings;
+  return `${store.state.user?.uid || ''}|${s.gsUrl || ''}|${lookKey(s)}|${plannerZone(s)}`;
+};
+function readSynced() {
+  try {
+    return localStorage.getItem(SYNC_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+function writeSynced(v) {
+  try {
+    localStorage.setItem(SYNC_KEY, v);
+  } catch { /* 無痕模式：下次再對一次 */ }
+}
+
+export function startLineSync() {
+  let last = '';
+  const kick = (delay) => {
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(syncLine, delay);
+  };
+  store.subscribe(() => {
+    if (store.state.status !== 'ready') return;
+    const want = syncWant();
+    if (want === last) return;
+    kick(last ? 4000 : 8000); // 換了主題：等 4 秒（可能還在挑）；剛打開網站：等 8 秒
+    last = want;
+  });
+  onExternalChange(() => {
+    if (store.state.status === 'ready' && readSynced() !== syncWant()) kick(8000);
+  });
+}
+
+async function syncLine() {
+  if (syncBusy) {
+    syncTimer = setTimeout(syncLine, 5000); // 上一次還在換：等它換完再對一次
+    return;
+  }
+  if (!bridgeOn() || store.state.status !== 'ready' || !store.state.settings.lineOn) return; // 沒有用 LINE 機器人：不用問
+  const v = externalState().version;
+  if (!v || v < MORNING_VERSION) return; // 舊版的 Apps Script 不記得選單是哪個主題
+  const want = syncWant();
+  if (readSynced() === want) return;
+  syncBusy = true;
+  let done = false;
+  try {
+    const s = store.state.settings;
+    let st = await bridgeCall('lineStatus', {}, { timeout: 30_000 });
+    markLine(st);
+    if (st.setup && st.paired) {
+      const look = lookKey(s);
+      if (st.menu && st.menuKey !== look) {
+        const image = await menuImage();
+        const before = st.menuKey;
+        st = await bridgeCall('lineMenu', { image, look }, { timeout: 90_000 });
+        // 舊版裝的選單不知道是哪個主題畫的：重畫一次就好，不用說「換了主題」
+        toast(before ? 'LINE 的選單也換成新主題的顏色了' : 'LINE 的選單更新好了，顏色跟你的主題一樣');
+      }
+      const zone = plannerZone(s);
+      if (st.morning?.on && st.morning.zone !== zone) {
+        st = await bridgeCall('lineMorning', { morning: { ...morningConfig(st.morning), zone } }, { timeout: 30_000 });
+      }
+      ui.status = st;
+      paintNow();
+    }
+    writeSynced(want);
+    done = true;
+  } catch { /* 連不上 Apps Script：下次打開或換主題時再試 */ } finally {
+    syncBusy = false;
+  }
+  // 換的時候主題又變了：再對一次
+  if (done && syncWant() !== want) syncTimer = setTimeout(syncLine, 4000);
 }
 
 async function run(btn, fn) {
@@ -319,6 +535,7 @@ async function setup(env) {
     const payload = { firebase: credentials(env) };
     if (token) payload.token = token;
     ui.status = await bridgeCall('lineSetup', payload, { timeout: 60_000 });
+    markLine(ui.status);
     ui.token = '';
     ui.msg = first ? '' : '重新連接好了';
     ui.msgTone = '';

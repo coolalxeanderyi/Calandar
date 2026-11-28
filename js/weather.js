@@ -59,14 +59,21 @@ function refresh(place) {
 
 const round = (v) => (Number.isFinite(v) ? Math.round(v) : null);
 
-export async function fetchWeather({ lat, lon }) {
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}`
-    + '&current=temperature_2m,weather_code'
-    + '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max'
-    + '&timezone=auto&forecast_days=2';
-  const r = await fetch(url);
+// 問天氣的網址（Apps Script 每天早上傳 LINE 訊息時也用同一個）
+export const weatherUrl = ({ lat, lon }) => `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}`
+  + '&current=temperature_2m,weather_code'
+  + '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max'
+  + '&timezone=auto&forecast_days=2';
+
+export async function fetchWeather(place) {
+  const r = await fetch(weatherUrl(place));
   if (!r.ok) throw new Error(`天氣服務回應 ${r.status}`);
-  const j = await r.json();
+  return parseWeather(await r.json());
+}
+
+// Open-Meteo 回傳的資料 → 計劃版用的格式
+export function parseWeather(j) {
+  if (!j || typeof j !== 'object') return null;
   const d = j.daily || {};
   return {
     offset: Number(j.utc_offset_seconds) || 0, // 那個地方的時差（秒），用來判斷那裡現在幾點

@@ -1,0 +1,189 @@
+// LINE 的圖文卡片（Flex Message）：顏色跟計劃版的主題一樣。
+// 這個檔案會跟 linebot.js 一起打包進 Apps Script，不能用到瀏覽器才有的東西。
+// 卡片的格式照 LINE 的規定：https://developers.line.biz/en/reference/messaging-api/#flex-message
+// 只用 box、text、separator 三種元件；按鈕是有 action 的 box，這樣按鈕的字也能用主題的顏色。
+import { getTheme } from './themes.js';
+
+// 標籤和課的顏色（跟 css/style.css 的 --tag-* 一樣；改了那邊，這裡也要一起改）
+export const TAG_HEX = {
+  light: { blue: '#2a78d6', orange: '#eb6834', aqua: '#1baf7a', yellow: '#eda100', magenta: '#e87ba4', green: '#008300', violet: '#6250d6', red: '#e34948' },
+  dark: { blue: '#3987e5', orange: '#d95926', aqua: '#199e70', yellow: '#c98500', magenta: '#d55181', green: '#0ca30c', violet: '#9085e9', red: '#e66767' },
+};
+
+// 深淺模式選「跟著系統」時，機器人不知道手機現在是不是深色模式，LINE 一律用淺色
+export const lineDark = (settings) => settings?.theme === 'dark';
+// 卡片和六格選單用的是哪一套顏色（換主題之後，這個字串會變）
+export const lookKey = (settings) => `${getTheme(settings?.palette).id}|${lineDark(settings) ? 'dark' : 'light'}`;
+
+export function lookOf(settings) {
+  const theme = getTheme(settings?.palette);
+  const dark = lineDark(settings);
+  const c = dark ? theme.dark : theme.light;
+  const tags = TAG_HEX[dark ? 'dark' : 'light'];
+  return { ...c, dark, key: lookKey(settings), tag: (id) => tags[id] || tags.blue };
+}
+
+// 兩個顏色混在一起（a 佔 t，0～1），用來做淡淡的底色（不用半透明，各種手機看起來都一樣）
+export function mix(a, b, t) {
+  const num = (c) => {
+    const m = /^#([0-9a-f]{6})$/i.exec(String(c || ''));
+    return m ? parseInt(m[1], 16) : 0;
+  };
+  const x = num(a);
+  const y = num(b);
+  const ch = (s) => Math.round(((x >> s) & 255) * t + ((y >> s) & 255) * (1 - t));
+  return `#${[16, 8, 0].map((s) => ch(s).toString(16).padStart(2, '0')).join('')}`;
+}
+
+const chars = (s) => [...String(s ?? '')];
+export const clipText = (s, n) => {
+  const c = chars(s);
+  return c.length > n ? `${c.slice(0, n - 1).join('')}…` : c.join('');
+};
+
+// LINE 規定一張卡片的 JSON 最多 10 KB（中文一個字 3 bytes），留一點空間
+export const MAX_BYTES = 9500;
+export function byteSize(obj) {
+  const s = JSON.stringify(obj);
+  let n = 0;
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  }
+  return n;
+}
+
+// 東西太多時，一次比一次少列幾項，直到卡片放得下
+export const FIT_STEPS = [
+  { classes: 5, tasks: 6, overdue: 3, events: 4, items: 12, title: 50 },
+  { classes: 4, tasks: 5, overdue: 2, events: 3, items: 9, title: 36 },
+  { classes: 3, tasks: 4, overdue: 2, events: 2, items: 7, title: 28 },
+  { classes: 2, tasks: 3, overdue: 1, events: 2, items: 5, title: 22 },
+  { classes: 1, tasks: 2, overdue: 1, events: 1, items: 3, title: 16 },
+];
+export function fit(make) {
+  let card = null;
+  for (const lim of FIT_STEPS) {
+    card = make(lim);
+    if (byteSize(card) <= MAX_BYTES) return card;
+  }
+  return card;
+}
+
+// ---------- 元件 ----------
+// LINE 不收空白的文字，空的時候放一個「—」；會很長的字才換行（wrap），短的字不用
+export const text = (t, o = {}) => ({ type: 'text', text: clipText(String(t ?? '').trim() || '—', 600), ...o });
+export const box = (layout, contents, o = {}) => ({ type: 'box', layout, contents: contents.filter(Boolean), ...o });
+export const separator = (look, margin = 'lg') => ({ type: 'separator', margin, color: look.line });
+
+// 按鈕的動作：送出一句話（聊天室會看到你按了什麼）、或悄悄送一段資料給機器人
+const label20 = (s) => clipText(s, 20);
+export const sayAction = (label, msg = label) => ({ type: 'message', label: label20(label), text: clipText(msg, 300) });
+export const postAction = (label, data, shown) => ({ type: 'postback', label: label20(label), data: String(data).slice(0, 300), displayText: clipText(shown || label, 300) });
+
+// 大按鈕（卡片最下面）：primary 用主題色，其他用淡淡的底色
+export function button(look, label, action, { primary = false } = {}) {
+  return box('vertical', [text(label, { size: 'sm', weight: 'bold', align: 'center', color: primary ? look.onAccent : look.accentText })], {
+    flex: 1,
+    backgroundColor: primary ? look.accent : look.wash,
+    borderColor: primary ? look.accentStrong : look.line,
+    borderWidth: '1px',
+    cornerRadius: '12px',
+    paddingAll: '9px',
+    action,
+  });
+}
+
+// 每一列右邊的小按鈕（完成、買好了）
+export function chip(look, label, action) {
+  return box('vertical', [text(label, { size: 'xs', weight: 'bold', color: look.onAccent })], {
+    flex: 0, backgroundColor: look.accent, cornerRadius: '14px', paddingAll: '5px', paddingStart: '12px', paddingEnd: '12px', action,
+  });
+}
+
+// 分區的小標籤，像網站上的紙膠帶（alignItems 讓它只有字那麼寬）
+export function tag(look, label, color, { first = false } = {}) {
+  return box('vertical', [
+    box('vertical', [text(label, { size: 'xs', weight: 'bold', color: look.ink })], {
+      backgroundColor: color, cornerRadius: '10px', paddingAll: '3px', paddingStart: '10px', paddingEnd: '10px',
+    }),
+  ], { alignItems: 'flex-start', margin: first ? 'none' : 'xl' });
+}
+
+// 卡片最上面：一小段紙膠帶、標題、副標題，下面可以再加幾行
+export function header(look, title, sub, extra = []) {
+  return box('vertical', [
+    box('vertical', [], { width: '44px', height: '8px', backgroundColor: look.tapes[0], cornerRadius: '3px' }),
+    text(title, { size: 'lg', weight: 'bold', color: look.ink, margin: 'md', wrap: true, maxLines: 3 }),
+    sub ? text(sub, { size: 'sm', color: look.ink2, margin: 'xs', wrap: true }) : null,
+    ...extra,
+  ], { paddingAll: '16px', paddingBottom: '14px' });
+}
+
+export function bubble(look, { head = null, body = [], foot = [], size = 'mega' }) {
+  const out = { type: 'bubble', size, styles: { body: { backgroundColor: look.paper } } };
+  if (head) {
+    out.header = head;
+    out.styles.header = { backgroundColor: look.accentSoft };
+  }
+  out.body = box('vertical', body.length ? body : [text('—', { size: 'xs' })], { paddingAll: '16px', paddingTop: head ? '14px' : '18px' });
+  const buttons = foot.filter(Boolean);
+  if (buttons.length) {
+    out.footer = box('horizontal', buttons, { spacing: 'sm', paddingAll: '12px', paddingTop: 'none' });
+    out.styles.footer = { backgroundColor: look.paper };
+  }
+  return out;
+}
+
+// ---------- 一列一列的內容 ----------
+// 任務：左邊是名稱，右邊是「完成」（做完的劃掉）
+export function taskRow(look, title, { done = false, action = null, chipLabel = '完成', sub = '' } = {}) {
+  const name = text(title, { size: 'sm', color: done ? look.ink3 : look.ink, wrap: true, maxLines: 3, ...(done ? { decoration: 'line-through' } : {}) });
+  const left = sub ? box('vertical', [name, text(sub, { size: 'xs', color: look.ink3, margin: 'xs' })], { flex: 1 }) : { ...name, flex: 1 };
+  const right = done ? text('✓', { flex: 0, size: 'sm', weight: 'bold', color: look.accentText }) : action ? chip(look, chipLabel, action) : null;
+  return box('horizontal', [left, right], { spacing: 'md', margin: 'md', alignItems: 'center' });
+}
+
+// 課：左邊一條課的顏色，底色是很淡的同一個顏色
+export function classRow(look, color, title, sub = '') {
+  const c = look.tag(color);
+  return box('horizontal', [
+    box('vertical', [], { width: '4px', backgroundColor: c, cornerRadius: '2px' }),
+    box('vertical', [
+      text(title, { size: 'sm', weight: 'bold', color: look.ink, wrap: true, maxLines: 2 }),
+      sub ? text(sub, { size: 'xs', color: look.ink2, margin: 'xs' }) : null,
+    ], { flex: 1, paddingStart: '10px' }),
+  ], { backgroundColor: mix(c, look.paper, look.dark ? 0.24 : 0.12), cornerRadius: '8px', paddingAll: '8px', margin: 'sm' });
+}
+
+// 時間＋名稱（Google 日曆的行程、記帳明細）
+export function timeRow(look, left, right, { tail = '' } = {}) {
+  return box('horizontal', [
+    text(left, { flex: 0, size: 'sm', weight: 'bold', color: look.accentText }),
+    text(right, { flex: 1, size: 'sm', color: look.ink, wrap: true, maxLines: 2 }),
+    tail ? text(tail, { flex: 0, size: 'sm', color: look.ink2, align: 'end' }) : null,
+  ], { spacing: 'md', margin: 'sm' });
+}
+
+// 左邊名稱、右邊數值
+export function kvRow(look, k, v, { strong = false } = {}) {
+  return box('horizontal', [
+    text(k, { flex: 2, size: 'sm', color: look.ink3 }),
+    text(v, { flex: 5, size: strong ? 'md' : 'sm', color: look.ink, align: 'end', wrap: true, ...(strong ? { weight: 'bold' } : {}) }),
+  ], { margin: 'sm' });
+}
+
+export const note = (look, t, o = {}) => text(t, { size: 'xs', color: look.ink3, margin: 'md', wrap: true, ...o });
+export const line = (look, t, o = {}) => text(t, { size: 'sm', color: look.ink2, margin: 'sm', wrap: true, ...o });
+
+// 進度條（預算用了多少）
+export function bar(look, pct, color) {
+  const p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  return box('horizontal', [
+    box('vertical', [], { flex: p, backgroundColor: color }),
+    box('vertical', [], { flex: 100 - p }),
+  ], { height: '8px', cornerRadius: '4px', backgroundColor: look.wash2, margin: 'md' });
+}
+
+// 整則訊息：卡片＋通知上看到的那一行字
+export const flexMessage = (contents, alt) => ({ type: 'flex', altText: clipText(String(alt || '').replace(/\s+/g, ' ').trim() || '外接大腦', 400), contents });

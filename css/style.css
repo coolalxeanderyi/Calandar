@@ -1662,3 +1662,10 @@ body.is-tl-dragging, body.is-tl-dragging * { cursor: grabbing !important; -webki
 .line-menu-title { margin: 0 0 4px; font-size: calc(15px * var(--fs)); }
 .line-menu-frame { margin: 8px 0; }
 .line-menu-preview { display: block; width: 100%; max-width: 420px; height: auto; border: 2px solid var(--line); border-radius: 14px; }
+/* 每天的訊息 */
+.line-morning > .gs-toggle { margin: 8px 0 4px; font-weight: 600; }
+.line-mo-time { max-width: 180px; margin-top: 10px; }
+.line-mo-time input { font-variant-numeric: tabular-nums; }
+.line-morning fieldset { margin-top: 10px; }
+.line-mo-sub { margin-left: 28px; color: var(--ink-2); font-size: calc(14px * var(--fs)); }
+.line-morning fieldset + .hint { margin-top: 10px; }

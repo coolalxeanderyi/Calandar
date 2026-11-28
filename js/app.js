@@ -28,6 +28,7 @@ import money from './views/money.js';
 import friends, { deleteFriend } from './views/friends.js';
 import { startAutoUpdate } from './update.js';
 import { bridgeOn, onExternalChange, startExternal, clearExternal, findEvent } from './gsync.js';
+import { startLineSync } from './lineui.js';
 import { initForms, startForms, stopForms, onFormsChange, forms, flushHidden } from './forms.js';
 import { setFormsEnv } from './formsui.js';
 
@@ -915,6 +916,7 @@ function wireEvents() {
     if (root.querySelector('.shell') && store.state.status === 'ready') renderView();
   });
   startExternal();
+  startLineSync(); // 換了主題：LINE 的選單也跟著換顏色
 
   // 過了午夜自動更新「今天」
   const checkDay = () => {

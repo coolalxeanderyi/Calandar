@@ -1,8 +1,9 @@
 // LINE 的六格選單圖：照計劃版現在的主題顏色畫（2500×1686，LINE 規定的大小），
-// 在「設定 → LINE 機器人」按一下就裝到 LINE 上（Apps Script 幫你上傳）。
+// 在「設定 → LINE 機器人」按一下就裝到 LINE 上（Apps Script 幫你上傳）；之後換了主題，lineui.js 會自動重畫換上去。
 // 六格按下去送出的字在 js/linebot.js 的 MENU，跟這裡畫的順序一樣。
 import { MENU } from './linebot.js';
-import { themeVars, isDarkMode } from './themes.js';
+import { themeVars } from './themes.js';
+import { lookKey, lineDark } from './lineflex.js';
 import { store } from './store.js';
 
 export const MENU_W = 2500;
@@ -17,10 +18,6 @@ const SUB = {
 };
 const EMOJI_FONT = '"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif';
 
-const lookKey = () => {
-  const s = store.state.settings;
-  return `${s.palette}|${s.theme}|${isDarkMode(s.theme)}`;
-};
 
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
@@ -32,9 +29,10 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
+// 跟圖文卡片同一套顏色：深淺模式選「跟著系統」時用淺色（LINE 那邊不知道手機現在是不是深色）
 export async function drawMenu() {
   const s = store.state.settings;
-  const v = themeVars(s.palette, s.theme);
+  const v = themeVars(s.palette, lineDark(s) ? 'dark' : 'light');
   const font = getComputedStyle(document.documentElement).getPropertyValue('--font').trim() || 'sans-serif';
   // 網站的字型可能還沒下載好：等一下（最多 2.5 秒），沒有就用系統字型
   try {
@@ -133,10 +131,10 @@ export async function menuImage() {
 
 // 設定裡的小預覽（換主題之後會重畫）
 let cached = { key: '', url: '' };
-export const previewFresh = () => cached.key === lookKey();
+export const previewFresh = () => cached.key === lookKey(store.state.settings);
 export const previewUrl = () => cached.url;
 export async function makePreview() {
-  const key = lookKey();
+  const key = lookKey(store.state.settings);
   if (cached.key === key && cached.url) return cached.url;
   const canvas = await drawMenu();
   const small = document.createElement('canvas');

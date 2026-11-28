@@ -12,7 +12,7 @@ import {
   bridgeOn, pingBridge, refreshInfo, checkScriptUrl, newKey, externalState, pickerCalendars, onExternalChange, reloadExternal,
 } from './gsync.js';
 import { scriptCode, SCRIPT_VERSION } from './gas-code.js';
-import { lineSection, bindLine, repaintLine, needsLineUpdate, MENU_VERSION } from './lineui.js';
+import { lineSection, bindLine, repaintLine, needsLineUpdate, needsMorningAuth, saveLinePending, MENU_VERSION, MORNING_VERSION } from './lineui.js';
 import { backupNow, backupState, onBackupChange, BACKUP_VERSION, CHANGES_VERSION } from './gsync.js';
 import { allTags, tagVar, colorName, ensureTags, renameTag, cycleTagColor, deleteTag, MAX_TAGS } from './tags.js';
 import { FONT_SIZES, fontScale, setFontScale } from './fontsize.js';
@@ -401,6 +401,7 @@ export function openSettings(env, { focus } = {}) {
         weatherOn: f.weatherOn.checked,
       });
       toast('已儲存設定');
+      saveLinePending(); // 每天的訊息改了還沒存的話，一起存（在背景，好了會再說一聲）
       return true;
     },
   });
@@ -762,7 +763,7 @@ function bridgeStatus() {
     : `<p class="hint">${ext.infoError ? esc(ext.infoError) : '正在讀取你的日曆清單…'}</p>`;
   return `
     <p class="settings-text gs-on">${icon('check')}已連接，會自動同步。</p>
-    ${ext.version && ext.version < SCRIPT_VERSION ? `<p class="gs-warn" role="status">Apps Script 裡的程式有新版本了${ext.version < CHANGES_VERSION ? '：換成新的之後，你在 Google 日曆改了行程，這裡大約 30 秒內就會更新（現在要等 2 分鐘）' : ext.version < MENU_VERSION ? '：換成新的之後，LINE 機器人會有六格選單，按了會一題一題問你' : ''}。請照下面「更新 Apps Script」的步驟換成新的程式碼。</p>` : ''}
+    ${ext.version && ext.version < SCRIPT_VERSION ? `<p class="gs-warn" role="status">Apps Script 裡的程式有新版本了${ext.version < CHANGES_VERSION ? '：換成新的之後，你在 Google 日曆改了行程，這裡大約 30 秒內就會更新（現在要等 2 分鐘）' : ext.version < MENU_VERSION ? '：換成新的之後，LINE 機器人會有六格選單、圖文卡片，也可以每天自動傳訊息給你' : ext.version < MORNING_VERSION ? '：換成新的之後，LINE 機器人會改用圖文卡片，也可以每天自動傳訊息給你' : ''}。請照下面「更新 Apps Script」的步驟換成新的程式碼。</p>` : ''}
     ${ext.version >= CHANGES_VERSION ? '<p class="hint gs-live">你在 Google 日曆新增、修改或刪掉行程，計劃版開著的時候大約 30 秒內就會更新；切回計劃版時會馬上檢查。</p>' : ''}
     <fieldset class="field gs-cals"><legend>在計劃版顯示這些日曆的行程</legend>
       ${calList}
@@ -785,7 +786,7 @@ function bridgeStatus() {
       <ol>
         <li>重新複製程式碼：${copyButtons}</li>
         <li>打開 <a href="https://script.google.com/home" target="_blank" rel="noopener">Apps Script</a>，點「計劃版同步」這個專案，把裡面的程式全部換成剛複製的，按「儲存」💾。</li>
-        <li>在上方的函式選單選 test，按「執行」（Run），照畫面允許權限。${needsLineUpdate() ? '這次多了「連接外部服務」的權限，是給 LINE 機器人用的（連到 LINE 和你的計劃版資料）。' : ''}雲端硬碟的權限是用來每天備份的，程式只會在「計劃版備份」資料夾裡放備份檔。</li>
+        <li>在上方的函式選單選 test，按「執行」（Run），照畫面允許權限。${needsLineUpdate() ? '這次多了「連接外部服務」的權限，是給 LINE 機器人用的（連到 LINE 和你的計劃版資料）。' : ''}${needsMorningAuth() ? '這次多了「在你不在時執行」的權限，是給每天自動傳 LINE 訊息用的（每 5 分鐘看一次時間）。' : ''}雲端硬碟的權限是用來每天備份的，程式只會在「計劃版備份」資料夾裡放備份檔。</li>
         <li>右上角「部署」→「管理部署作業」（Manage deployments）→ 按鉛筆圖示（編輯）→「版本」選「新版本」（New version）→「部署」。網址不會變，不用重新貼。</li>
       </ol>
       <p class="hint">如果顯示「需要再授權一次」：一樣在函式選單選 test，按「執行」，允許權限就好。</p>
