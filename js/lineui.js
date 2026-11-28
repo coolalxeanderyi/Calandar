@@ -11,7 +11,7 @@ import { flexHtml } from './flexview.js';
 import { weatherFor } from './weather.js';
 import { mascot } from './mascot.js';
 import { plannerZone, zoneCity } from './zone.js';
-import { menuImages, makePreview, previewFresh, previewUrls, MENU_PAGES } from './linemenu.js';
+import { menuImages, makePreview, previewFresh, previewUrls, MENU_PAGES, menuKey } from './linemenu.js';
 
 export const LINE_VERSION = 4;
 export const MENU_VERSION = 5; // 六格選單、一題一題問
@@ -35,6 +35,17 @@ const MESSAGES = {
   'line-unpaired': '要先配對好 LINE，才能傳訊息給你。',
 };
 const errText = (err) => MESSAGES[err?.code] || err?.message || String(err);
+
+// 把兩頁的選單裝到 LINE 上：先用小的圖（換頁快）；LINE 不收的話，改用原本大小的圖再裝一次
+async function installMenu() {
+  const extra = { look: menuKey(store.state.settings), site: siteUrl() };
+  try {
+    return await bridgeCall('lineMenu', { ...(await menuImages()), ...extra }, { timeout: 120_000 });
+  } catch (err) {
+    if (err?.code !== 'line-menu') throw err;
+    return bridgeCall('lineMenu', { ...(await menuImages({ big: true })), ...extra }, { timeout: 120_000 });
+  }
+}
 // 網站的網址：Apps Script 記下來，LINE 卡片上的主題橫幅圖片放在這個網站上
 const siteUrl = () => {
   try {
@@ -498,8 +509,7 @@ export function bindLine(form, env) {
     } else if (t.matches('[data-line-menu]')) {
       e.preventDefault();
       await run(t, async () => {
-        const { image, image2 } = await menuImages();
-        ui.status = await bridgeCall('lineMenu', { image, image2, look: lookKey(store.state.settings), site: siteUrl() }, { timeout: 120_000 });
+        ui.status = await installMenu();
         ui.msg = '選單裝好了！打開 LINE 的聊天室，下面就看得到，按最上面的「更多」換到第二頁（沒看到的話，關掉聊天室再打開一次）。';
         ui.msgTone = '';
       });
@@ -557,7 +567,7 @@ let syncTimer = 0;
 let syncBusy = false;
 const syncWant = () => {
   const s = store.state.settings;
-  return `${store.state.user?.uid || ''}|${s.gsUrl || ''}|${lookKey(s)}|${plannerZone(s)}|v${externalState().version || 0}|${siteUrl()}`;
+  return `${store.state.user?.uid || ''}|${s.gsUrl || ''}|${menuKey(s)}|${plannerZone(s)}|v${externalState().version || 0}|${siteUrl()}`;
 };
 function readSynced() {
   try {
@@ -631,14 +641,15 @@ async function syncLine() {
     let st = await bridgeCall('lineStatus', { site: siteUrl() }, { timeout: 30_000 });
     markLine(st);
     if (st.setup && st.paired) {
-      const look = lookKey(s);
+      const look = menuKey(s);
       // 舊版的 Apps Script（第 6 版）只能裝一頁的選單：先不動，等換成第 7 版
       if (v >= REMIND_VERSION && st.menu && (st.menuKey !== look || st.menuPages !== 2)) {
-        const { image, image2 } = await menuImages();
-        const before = st.menuKey;
+        const before = String(st.menuKey || '');
         const pages = st.menuPages;
-        st = await bridgeCall('lineMenu', { image, image2, look, site: siteUrl() }, { timeout: 120_000 });
-        toast(pages !== 2 ? 'LINE 的選單換成兩頁的了：按最上面的「更多」換頁' : before ? 'LINE 的選單也換成新主題的顏色了' : 'LINE 的選單更新好了，顏色跟你的主題一樣');
+        st = await installMenu();
+        // 主題沒變、只是圖改了（例如縮小）：說更新好了就好
+        const sameTheme = before.split('|').slice(0, 2).join('|') === lookKey(s);
+        toast(pages !== 2 ? 'LINE 的選單換成兩頁的了：按最上面的「更多」換頁' : sameTheme ? 'LINE 的選單更新好了：圖變小了，換頁會快一點' : before ? 'LINE 的選單也換成新主題的顏色了' : 'LINE 的選單更新好了，顏色跟你的主題一樣');
       }
       const zone = plannerZone(s);
       if (st.morning?.on && st.morning.zone !== zone) {

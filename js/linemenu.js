@@ -12,6 +12,12 @@ import { store } from './store.js';
 export const MENU_W = 2500;
 export const MENU_H = 1686;
 export const MENU_TAB = 250; // 最上面分頁那一條的高度（Apps Script 的 MENU_TAB 也是 250）
+// 上傳的圖：畫好之後縮成 1200×810（LINE 選單也收這個大小，照比例放大），檔案小很多，LINE 換頁比較快
+export const UPLOAD_W = 1200;
+export const UPLOAD_H = 810;
+// 選單的圖改了（例如這次縮小）就加一：已經裝好的選單，網站會自動重新上傳一次
+export const MENU_ART = 2;
+export const menuKey = (settings) => `${lookKey(settings)}|m${MENU_ART}`;
 export const MENU_PAGES = [
   { id: 'a', label: '常用', items: MENU },
   { id: 'b', label: '更多', items: MENU_MORE },
@@ -100,17 +106,9 @@ function drawPage(page, v, font, pics, dark) {
   canvas.height = MENU_H;
   const ctx = canvas.getContext('2d');
 
-  // 下面六格的底：跟網站的背景一樣，有點點
+  // 下面六格的底：網站的背景色（不畫點點：點點會讓圖變大很多，LINE 換頁就要等比較久）
   ctx.fillStyle = v['--bg'];
   ctx.fillRect(0, 0, MENU_W, MENU_H);
-  ctx.fillStyle = v['--dot'];
-  for (let y = MENU_TAB + 23; y < MENU_H; y += 46) {
-    for (let x = 23; x < MENU_W; x += 46) {
-      ctx.beginPath();
-      ctx.arc(x, y, 4.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
 
   // 最上面：主題的封面圖案（深色模式暗一點，跟卡片的橫幅一樣）
   if (pics.cover) {
@@ -236,24 +234,40 @@ export async function drawMenus() {
   return MENU_PAGES.map((p) => drawPage(p, v, font, pics, dark));
 }
 
+// 縮小（用瀏覽器最好的縮圖方式，字才不會糊）
+function shrink(canvas, w, h) {
+  const small = document.createElement('canvas');
+  small.width = w;
+  small.height = h;
+  const ctx = small.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(canvas, 0, 0, w, h);
+  return small;
+}
+
 // 上傳用：JPEG，每張不超過 1 MB（LINE 的限制）
-function jpeg(canvas) {
-  for (const q of [0.9, 0.82, 0.72, 0.6]) {
+function jpeg(canvas, qualities) {
+  for (const q of qualities) {
     const url = canvas.toDataURL('image/jpeg', q);
     if (url.length * 0.75 < 950_000) return url;
   }
   throw Object.assign(new Error('選單的圖太大了'), { code: 'bad-image' });
 }
 
-export async function menuImages() {
-  let canvases = await drawMenus();
+// 平常上傳 1200×810 的小圖（每張大約 100 KB）；big：LINE 不收小圖的話，改用原本 2500×1686 的大小
+export async function menuImages({ big = false } = {}) {
+  const pack = (canvases) => {
+    const [a, b] = big ? canvases : canvases.map((c) => shrink(c, UPLOAD_W, UPLOAD_H));
+    const qs = big ? [0.8, 0.72, 0.6] : [0.86, 0.8, 0.72];
+    return { image: jpeg(a, qs), image2: jpeg(b, qs) };
+  };
   try {
-    return { image: jpeg(canvases[0]), image2: jpeg(canvases[1]) };
+    return pack(await drawMenus());
   } catch (err) {
     if (err.code === 'bad-image') throw err;
     // 有的瀏覽器不讓把畫了 SVG 的圖存下來：改成只用顏色畫
-    canvases = await drawPlain();
-    return { image: jpeg(canvases[0]), image2: jpeg(canvases[1]) };
+    return pack(await drawPlain());
   }
 }
 
@@ -269,22 +283,16 @@ async function drawPlain() {
 let cached = { key: '', urls: [] };
 export const previewFresh = () => cached.key === lookKey(store.state.settings);
 export const previewUrls = () => cached.urls;
-const shrink = (canvases) => canvases.map((canvas) => {
-  const small = document.createElement('canvas');
-  small.width = 750;
-  small.height = Math.round((750 * MENU_H) / MENU_W);
-  small.getContext('2d').drawImage(canvas, 0, 0, small.width, small.height);
-  return small.toDataURL('image/jpeg', 0.85);
-});
+const previews = (canvases) => canvases.map((canvas) => shrink(canvas, 750, Math.round((750 * MENU_H) / MENU_W)).toDataURL('image/jpeg', 0.85));
 export async function makePreview() {
   const key = lookKey(store.state.settings);
   if (cached.key === key) return cached.urls;
   let urls = [];
   try {
-    urls = shrink(await drawMenus());
+    urls = previews(await drawMenus());
   } catch {
     try {
-      urls = shrink(await drawPlain()); // 有的瀏覽器不讓把畫了 SVG 的圖存下來
+      urls = previews(await drawPlain()); // 有的瀏覽器不讓把畫了 SVG 的圖存下來
     } catch {
       urls = [];
     }
