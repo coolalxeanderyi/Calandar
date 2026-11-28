@@ -9,7 +9,7 @@ import { parseMoney, catsOf, catOf, fmtMoney, summarize, roundMoney, fallbackCat
 import { parseShop, shopCatsOf, shopCatOf, guessShopCat } from './shoplist.js';
 import {
   normalize, normalizeSettings, newDoc, expandTasks, isDone, isRepeating, compareTasks, endTime, MAX_TAGS, TAG_COLORS, MONEY_MAX,
-  classesOn, classStatus, compareClasses, classTime,
+  classesOn, classStatus, compareClasses, classTime, remindMinutes,
 } from './model.js';
 import { parseFriend, birthdayInfo } from './friends.js';
 import { dateInfo, emojiOf } from './dates.js';
@@ -17,11 +17,13 @@ import { addDays, diffDays, fmtShort, weekdayOf, weekStartKey, orderedWeekdays, 
 import { friendFor, mergeResponse } from './forms.js';
 import { parseWeather, weatherLine } from './weather.js';
 import {
-  lookOf, bubble, header, tag, taskRow, classRow, timeRow, kvRow, note, line, bar, button, mix, separator,
+  lookOf, bubble, header, tag, taskRow, classRow, timeRow, kvRow, dayRow, note, line, bar, button, mix, separator,
   sayAction, postAction, text as ftext, fit, FIT_STEPS,
 } from './lineflex.js';
 
 export { weatherUrl } from './weather.js'; // Apps Script 問天氣用的網址（跟網站一樣）
+export { siteBase } from './lineflex.js'; // 網站的網址（卡片的主題橫幅放在那裡）
+export { addDays }; // Apps Script 算日期用
 
 const LIST_MAX = 30; // 「完成 3」最多記得幾項
 const UNDO_FOR = 60 * 60_000; // 一小時內可以「復原」
@@ -37,7 +39,16 @@ export const MENU = [
   { key: 'task', label: '新增／完成任務', text: '新增或完成任務', emoji: '✅' },
   { key: 'shop', label: '購物清單', text: '購物清單', emoji: '🛒' },
 ];
-const MENU_TEXTS = new Set(MENU.map((m) => m.text));
+// 選單第二頁「更多」
+export const MENU_MORE = [
+  { key: 'classes', label: '課表', text: '課表', emoji: '📚' },
+  { key: 'week', label: '這週行程', text: '這週行程', emoji: '🗓️' },
+  { key: 'spend', label: '這個月花多少', text: '這個月花多少', emoji: '📊' },
+  { key: 'days', label: '生日和重要日子', text: '生日和重要日子', emoji: '🎂' },
+  { key: 'search', label: '查詢', text: '查詢', emoji: '🔍' },
+  { key: 'help', label: '說明', text: '說明', emoji: '❓' },
+];
+const MENU_TEXTS = new Set([...MENU, ...MENU_MORE].map((m) => m.text));
 const CANCEL = { label: '取消', text: '不記了' };
 
 export const HELP = [
@@ -62,7 +73,7 @@ export const HELP = [
   '↩️ 復原：取消剛剛那一筆',
   '✋ 問到一半想停：打「取消」',
   '',
-  '⏰ 每天的訊息：在計劃版「設定 → LINE 機器人」打開，每天早上把今天的安排傳給你',
+  '⏰ 每天的訊息、任務提醒：在計劃版「設定 → LINE 機器人」打開',
 ].join('\n');
 
 // ---------- 每天的訊息（Apps Script 每 5 分鐘看一次時間，到了就傳） ----------
@@ -103,12 +114,14 @@ const HELLO = {
     '早安！先把最重要的事做完吧', '早安 ☕ 排好今天，心裡就踏實了', '早安！今天也一步一步來', '早安 🌱 有進步就很好了',
   ],
   weekend: ['週末早安！今天放慢一點也沒關係 😌', '早安～週末愉快！', '週末早安 ☀️ 做點喜歡的事吧', '早安！好好休息，也好好玩', '週末早安～睡飽了嗎？', '早安 🧺 週末也別忘了照顧自己'],
+  holiday: ['早安！今天放假，好好休息 😌', '早安～假期愉快！', '早安 🎉 放假的日子，做點喜歡的事吧', '早安！難得放假，慢慢來就好'],
   noon: ['午安！今天過得還順利嗎？', '午安 🍱 記得吃飯、休息一下', '午安～下午也一起加油', '午安！喝口水，再繼續'],
   evening: ['晚安！先看看明天的安排 🌙', '晚上好～今天辛苦了', '晚安 🌙 早點休息，明天見', '晚上好！明天的事先排好，今晚就放心睡'],
 };
-export function greetingFor(day, hm, weekend) {
+// off：'holiday'（國定假日）、true 或 'weekend'（週末）、false（平常日）
+export function greetingFor(day, hm, off) {
   const h = toMin(hm) / 60;
-  const list = h >= 18 ? HELLO.evening : h >= 11 ? HELLO.noon : weekend ? HELLO.weekend : HELLO.morning;
+  const list = h >= 18 ? HELLO.evening : h >= 11 ? HELLO.noon : off === 'holiday' ? HELLO.holiday : off ? HELLO.weekend : HELLO.morning;
   const n = Math.round(Date.parse(`${day}T00:00:00Z`) / 86400000) || 0;
   return list[((n % list.length) + list.length) % list.length];
 }
@@ -193,6 +206,37 @@ export function morning(ctx, cfg) {
   return bot.result();
 }
 
+// ---------- 任務提醒（Apps Script 每 5 分鐘看一次） ----------
+// [from, to] 這幾天裡要提醒的任務（照每個任務的「提醒」設定，跟 Google 日曆的提醒一樣）
+// 回傳 [{ id, occ, title, date, time, end, at: { date, hm } }]，at 是那個時區要提醒的日期和時間
+export function remindItems(rawTasks, from, to) {
+  const tasks = (rawTasks || []).filter((d) => d && d.id).map((d) => ({ ...normalize('tasks', d), id: d.id }));
+  const out = [];
+  for (const t of expandTasks(tasks, from, to)) {
+    if (isDone(t)) continue;
+    const m = remindMinutes(t);
+    if (m === null) continue;
+    const at = (t.time ? toMin(t.time) : 0) - m;
+    out.push({
+      id: t.id, occ: t.occ || '', title: clip(t.title, 60), date: t.date, time: t.time || '',
+      end: t.time && t.duration ? endTime(t) : '',
+      at: { date: addDays(t.date, Math.floor(at / 1440)), hm: fromMin(((at % 1440) + 1440) % 1440) },
+    });
+  }
+  return out;
+}
+
+// 提醒卡片：item 是 remindItems 的一項，再加上 startAt（任務開始的時間，毫秒）
+export function reminder(ctx, item) {
+  const bot = makeBot(ctx);
+  try {
+    bot.reminder(item || {});
+  } catch (err) {
+    bot.fail(`⏰ 提醒：${item && item.title ? item.title : ''}`);
+  }
+  return bot.result();
+}
+
 function makeBot(ctx) {
   const today = ctx.today;
   const settings = normalizeSettings(ctx.settings || {});
@@ -214,7 +258,7 @@ function makeBot(ctx) {
   // 圖文卡片：顏色跟計劃版的主題一樣（lineflex.js）
   // 有卡片的時候，下面的快速按鈕用 cardQuick（卡片上已經有的按鈕就不再重複）；
   // 卡片送不出去、改傳純文字時，用原本的 quick
-  const look = lookOf(settings);
+  const look = lookOf(settings, ctx.site || '');
   let card = null;
   let alt = '';
   let cardQuick = [];
@@ -315,6 +359,7 @@ function makeBot(ctx) {
       : button(look, '看待辦', sayAction('看待辦', '待辦'));
     setCard(bubble(look, {
       size: 'kilo',
+      art: 'slim',
       body: [
         tag(look, kind === '行程' ? '📅 新增了行程' : '✅ 新增了任務', look.tapes[0], { first: true }),
         ftext(p.title, { size: 'lg', weight: 'bold', color: look.ink, margin: 'md', wrap: true, maxLines: 4 }),
@@ -478,6 +523,47 @@ function makeBot(ctx) {
     if (!any) say('　這段時間沒有排任務 🎉');
     setList(items);
     quick = items.length ? doneButtons(items.length) : [];
+    // 卡片：一天一個小標籤，課、任務（有「完成」）、Google 日曆
+    const open = list.filter((t) => !isDone(t)).length;
+    const nEvents = events.filter((e) => typeof e !== 'string').length;
+    const nClasses = (() => {
+      let n = 0;
+      for (let k = from; k <= to; k = addDays(k, 1)) n += classesOn(allClasses, k).length;
+      return n;
+    })();
+    const sum = daySummary(nClasses, open, nEvents);
+    const other = title === '這週' ? ['看下週', '下週行程'] : title === '下週' ? ['看這週', '這週行程'] : null;
+    setCard(fit((lim) => {
+      const body = [];
+      let shown = 0;
+      let hidden = 0;
+      for (let k = from; k <= to; k = addDays(k, 1)) {
+        const day = list.filter((t) => t.date === k);
+        const evs = evByDay.get(k) || [];
+        const classes = classesOn(allClasses, k);
+        if (!day.length && !evs.length && !classes.length) continue;
+        body.push(tag(look, dayLabel(k, today), k === today ? look.tapes[0] : look.tapes[1], { first: !body.length }));
+        for (const c of classes.slice(0, 2)) body.push(timeRow(look, c.start || '📚', `📚 ${clip(c.name, lim.title)}`));
+        if (classes.length > 2) body.push(note(look, `還有 ${classes.length - 2} 堂課`, { margin: 'xs' }));
+        for (const t of day) {
+          if (shown >= lim.items) {
+            hidden++;
+            continue;
+          }
+          body.push(taskRow(look, taskTitle(t, lim.title), { done: isDone(t), action: doneAct(t) }));
+          shown++;
+        }
+        for (const e of evs.slice(0, 2)) body.push(timeRow(look, evTime(e), `🗓 ${clip(e.title, lim.title)}`));
+        if (evs.length > 2) body.push(note(look, `還有 ${evs.length - 2} 個行程`, { margin: 'xs' }));
+      }
+      if (hidden) body.push(note(look, `還有 ${hidden} 項任務沒列出來，到網站上看`));
+      if (!body.length) body.push(line(look, '這段時間沒有排事情 🎉', { margin: 'none' }));
+      return bubble(look, {
+        head: header(look, `📆 ${title}`, `${fmtShort(from)}–${fmtShort(to)}・${sum}`),
+        body,
+        foot: other ? [button(look, other[0], sayAction(other[0], other[1]))] : [],
+      });
+    }), `📆 ${title}（${fmtShort(from)}–${fmtShort(to)}）：${sum}`);
   }
 
   // 還沒做完的任務（回傳清單上有幾項）
@@ -632,7 +718,7 @@ function makeBot(ctx) {
         : budgetRows(month, sum.out, `${Number(month.slice(5))} 月支出`)),
     ];
     setCard(bubble(look, {
-      head: header(look, type === 'in' ? '💰 記了一筆收入' : '💸 記了一筆支出', '', [ftext(fmtMoney(value, currency), { size: 'xxl', weight: 'bold', color: look.ink, margin: 'sm' })]),
+      head: header(look, type === 'in' ? '💰 記了一筆收入' : '💸 記了一筆支出', '', [ftext(fmtMoney(value, currency), { size: 'xxl', weight: 'bold', color: look.ink, margin: 'sm' })], { art: 'slim' }),
       body,
       foot: [button(look, '復原', sayAction('復原')), button(look, '這個月花多少', sayAction('這個月花多少'))],
     }), `💰 ${type === 'in' ? '收入' : '支出'} ${fmtMoney(value, currency)}：${title || c.name}（${Number(month.slice(5))} 月${type === 'in' ? '收入' : '支出'} ${fmtMoney(type === 'in' ? sum.in : sum.out, currency)}）`, ['今天花多少']);
@@ -819,30 +905,57 @@ function makeBot(ctx) {
   }
 
   // ---------- 課表 ----------
+  const NO_CLASSES = '📚 還沒有課表。到計劃版的「課表」新增，今天的課就會出現在這裡。';
+
   function showClassesDay(key) {
     const classes = classesOn(load('classes'), key);
     if (!load('classes').length) {
-      say('📚 還沒有課表。到計劃版的「課表」新增，今天的課就會出現在這裡。');
+      say(NO_CLASSES);
       return;
     }
     say(`📚 ${dayLabel(key, today)}的課`);
     if (!classes.length) say('　沒有課 🎉');
     for (const c of classes) say(`${classLine(c)}${c.teacher ? `，${clip(c.teacher, 20)}` : ''}`);
+    const other = key === today ? ['看明天的課', '明天的課'] : ['看今天的課', '今天的課'];
+    setCard(fit((lim) => bubble(look, {
+      head: header(look, `📚 ${dayLabel(key, today)}的課`, classes.length ? `${classes.length} 堂課` : '沒有課 🎉'),
+      body: classes.length
+        ? [...classes.slice(0, lim.classes + 3).map((c) => classRow(look, c.color, `${classTime(c)}　${clip(c.name, lim.title)}`, classSub(c))),
+          classes.length > lim.classes + 3 ? note(look, `還有 ${classes.length - lim.classes - 3} 堂課`) : null]
+        : [line(look, '沒有課，好好休息 🎉', { margin: 'none' })],
+      foot: [button(look, other[0], sayAction(other[0], other[1])), button(look, '整個課表', sayAction('整個課表', '課表'))],
+    })), `📚 ${dayLabel(key, today)}的課：${classes.length ? classes.map((c) => `${c.start} ${c.name}`).join('、') : '沒有課'}`);
   }
 
   function showTimetable() {
     const all = load('classes').filter((c) => classStatus(c, today) !== 'ended' && c.days.length && c.start).sort(compareClasses);
     if (!all.length) {
-      say('📚 還沒有課表。到計劃版的「課表」新增，今天的課就會出現在這裡。');
+      say(NO_CLASSES);
       return;
     }
     say('📚 課表');
-    for (const d of orderedWeekdays(W)) {
-      const day = all.filter((c) => c.days.includes(d));
-      if (!day.length) continue;
+    const days = orderedWeekdays(W).map((d) => [d, all.filter((c) => c.days.includes(d))]).filter(([, list]) => list.length);
+    for (const [d, list] of days) {
       say('', `星期${WEEKDAYS[d]}${d === weekdayOf(today) ? '（今天）' : ''}`);
-      for (const c of day) say(`${classLine(c)}${classStatus(c, today) === 'upcoming' ? `（${fmtShort(c.from)} 開始）` : ''}`);
+      for (const c of list) say(`${classLine(c)}${classStatus(c, today) === 'upcoming' ? `（${fmtShort(c.from)} 開始）` : ''}`);
     }
+    const total = days.reduce((n, [, list]) => n + list.length, 0);
+    setCard(fit((lim) => {
+      const body = [];
+      let shown = 0;
+      let g = 0;
+      for (const [d, list] of days) {
+        body.push(tag(look, `星期${WEEKDAYS[d]}${d === weekdayOf(today) ? '（今天）' : ''}`, look.tapes[g++ % 4], { first: !body.length }));
+        for (const c of list) {
+          if (shown >= lim.items + 4) break;
+          const later = classStatus(c, today) === 'upcoming' ? `${fmtShort(c.from)} 開始` : '';
+          body.push(classRow(look, c.color, `${classTime(c)}　${clip(c.name, lim.title)}`, [classSub(c), later].filter(Boolean).join('・')));
+          shown++;
+        }
+      }
+      if (total > shown) body.push(note(look, `還有 ${total - shown} 堂，到網站的「課表」看全部`));
+      return bubble(look, { head: header(look, '📚 課表', `一週 ${total} 堂課`), body });
+    }), `📚 課表：一週 ${total} 堂課`);
   }
 
   // ---------- 朋友、生日、重要日子 ----------
@@ -874,18 +987,67 @@ function makeBot(ctx) {
     return `${m[1] ? `${m[1]}/` : ''}${Number(m[2])}/${Number(m[3])}`;
   }
 
-  function showBirthdays() {
+  // 生日（朋友、重要日子裡的生日），照還有幾天排
+  function birthdayRows() {
     const rows = [];
     for (const f of load('friends')) {
       const info = birthdayInfo(f, today);
-      if (info) rows.push({ days: info.days, line: `🎂 ${f.name} ${fmtShort(info.target)}${info.days === 0 ? '（今天！）' : `（還有 ${info.days} 天${info.age ? `，滿 ${info.age} 歲` : ''}）`}${f.likes.length ? `\n　喜歡：${f.likes.slice(0, 5).join('、')}` : ''}` });
+      if (!info) continue;
+      rows.push({
+        days: info.days, emoji: '🎂', title: `${f.name} 生日`, target: info.target,
+        when: info.days === 0 ? '今天！' : `還有 ${info.days} 天`,
+        sub: [fmtShort(info.target), info.age ? `滿 ${info.age} 歲` : '', f.likes.length ? `喜歡 ${f.likes.slice(0, 3).join('、')}` : ''].filter(Boolean).join('・'),
+        line: `🎂 ${f.name} ${fmtShort(info.target)}${info.days === 0 ? '（今天！）' : `（還有 ${info.days} 天${info.age ? `，滿 ${info.age} 歲` : ''}）`}${f.likes.length ? `\n　喜歡：${f.likes.slice(0, 5).join('、')}` : ''}`,
+      });
     }
     for (const d of load('dates')) {
       if (d.kind !== 'birthday') continue;
       const info = dateInfo(d, today);
-      if (info) rows.push({ days: info.days, line: `🎂 ${d.title} ${fmtShort(info.target)}${info.isToday ? '（今天！）' : `（還有 ${info.days} 天${info.small ? `，${info.small}` : ''}）`}` });
+      if (!info) continue;
+      rows.push({
+        days: info.days, emoji: '🎂', title: d.title, target: info.target,
+        when: info.isToday ? '今天！' : `還有 ${info.days} 天`,
+        sub: [fmtShort(info.target), info.small].filter(Boolean).join('・'),
+        line: `🎂 ${d.title} ${fmtShort(info.target)}${info.isToday ? '（今天！）' : `（還有 ${info.days} 天${info.small ? `，${info.small}` : ''}）`}`,
+      });
     }
-    rows.sort((a, b) => a.days - b.days);
+    return rows.sort((a, b) => a.days - b.days);
+  }
+
+  // 重要日子（倒數、紀念日、正數），已經過了的不算；onlyOthers：生日另外列的時候不重複
+  function dateRows(onlyOthers) {
+    return load('dates')
+      .filter((d) => !onlyOthers || d.kind !== 'birthday')
+      .map((d) => ({ d, info: dateInfo(d, today) }))
+      .filter((r) => r.info && !r.info.past)
+      .sort((a, b) => (a.info.counting ? 1e6 : a.info.days) - (b.info.counting ? 1e6 : b.info.days))
+      .map(({ d, info }) => {
+        const when = info.counting ? info.small : info.isToday ? '今天！' : `還有 ${info.days} 天`;
+        return {
+          emoji: emojiOf(d), title: d.title, when, sub: [fmtShort(info.target), info.counting ? '' : info.small].filter(Boolean).join('・'),
+          line: `${emojiOf(d)} ${d.title}：${info.counting ? info.small : info.isToday ? '今天！' : `還有 ${info.days} 天${info.small ? `，${info.small}` : ''}`}（${fmtShort(info.target)}）`,
+        };
+      });
+  }
+
+  // 生日和重要日子的卡片（只要生日、只要重要日子、或兩個都要）
+  function daysCard(title, sections) {
+    const total = sections.reduce((n, sec) => n + sec.rows.length, 0);
+    setCard(fit((lim) => {
+      const body = [];
+      sections.forEach((sec, i) => {
+        if (!sec.rows.length) return;
+        if (sections.length > 1) body.push(tag(look, sec.label, look.tapes[i % 4], { first: !body.length }));
+        const n = Math.min(sec.rows.length, lim.items - 2);
+        for (const r of sec.rows.slice(0, n)) body.push(dayRow(look, r.emoji, clip(r.title, lim.title), r.sub, r.when));
+        if (sec.rows.length > n) body.push(note(look, `還有 ${sec.rows.length - n} 個，到網站上看`));
+      });
+      return bubble(look, { head: header(look, title, `${total} 個`), body });
+    }), `${title}：${sections.flatMap((sec) => sec.rows.slice(0, 3)).map((r) => `${r.title}（${r.when}）`).join('、')}`);
+  }
+
+  function showBirthdays() {
+    const rows = birthdayRows();
     if (!rows.length) {
       say('還沒有記任何生日。傳「朋友 小美 3/14」就能記。');
       return;
@@ -893,6 +1055,21 @@ function makeBot(ctx) {
     const soon = rows.filter((r) => r.days <= 60);
     say(soon.length ? '🎂 接下來 60 天的生日' : '🎂 接下來的生日');
     for (const r of (soon.length ? soon : rows).slice(0, 10)) say(r.line);
+    daysCard(soon.length ? '🎂 接下來 60 天的生日' : '🎂 接下來的生日', [{ label: '生日', rows: (soon.length ? soon : rows).slice(0, 10) }]);
+  }
+
+  // 選單第二頁的「生日和重要日子」：兩種一起列
+  function showDays() {
+    const births = birthdayRows().filter((r) => r.days <= 60).slice(0, 10);
+    const others = dateRows(true).slice(0, 12);
+    if (!births.length && !others.length) {
+      say('還沒有記生日和重要日子。傳「朋友 小美 3/14」記生日，傳「倒數 12/20 回台灣」加重要日子。');
+      return;
+    }
+    say('🎂 生日和重要日子');
+    if (births.length) say('', '接下來 60 天的生日', ...births.map((r) => r.line));
+    if (others.length) say('', '重要日子', ...others.map((r) => r.line));
+    daysCard('🎂 生日和重要日子', [{ label: '🎂 接下來的生日', rows: births }, { label: '⏳ 重要日子', rows: others }]);
   }
 
   function addDate(raw, prefix) {
@@ -910,19 +1087,14 @@ function makeBot(ctx) {
   }
 
   function showDates() {
-    const rows = load('dates')
-      .map((d) => ({ d, info: dateInfo(d, today) }))
-      .filter((r) => r.info && !r.info.past)
-      .sort((a, b) => (a.info.counting ? 1e6 : a.info.days) - (b.info.counting ? 1e6 : b.info.days));
+    const rows = dateRows(false).slice(0, 12);
     if (!rows.length) {
       say('⏳ 還沒有重要日子。傳「倒數 12/20 回台灣」就能加。');
       return;
     }
     say('⏳ 重要日子');
-    for (const { d, info } of rows.slice(0, 12)) {
-      const when = info.counting ? info.small : info.isToday ? '今天！' : `還有 ${info.days} 天${info.small ? `，${info.small}` : ''}`;
-      say(`${emojiOf(d)} ${d.title}：${when}（${fmtShort(info.target)}）`);
-    }
+    for (const r of rows) say(r.line);
+    daysCard('⏳ 重要日子', [{ label: '重要日子', rows }]);
   }
 
   // ---------- 找紀錄 ----------
@@ -993,6 +1165,7 @@ function makeBot(ctx) {
     }
     if (p.a === 'done' && p.id) actDone(p.id, /^\d{4}-\d{2}-\d{2}$/.test(p.occ || '') ? p.occ : '');
     else if (p.a === 'buy' && p.id) actBuy(p.id);
+    else if (p.a === 'snooze') say('好，等一下再提醒你 ⏰');
     else say('這個按鈕已經不能用了，再按一次選單就好。');
   }
 
@@ -1048,9 +1221,19 @@ function makeBot(ctx) {
     const evening = toMin(hm) >= 18 * 60;
     const key = evening ? addDays(today, 1) : today;
     const weekend = [0, 6].includes(weekdayOf(key));
-    const hello = greetingFor(key, hm, weekend);
+    // 國定假日（Apps Script 讀 Google 日曆的台灣國定假日）：跟週末一樣不放課表
+    let holiday = '';
+    if (typeof ctx.holiday === 'function') {
+      try {
+        holiday = clip(String(ctx.holiday(key) || '').trim(), 16);
+      } catch {
+        holiday = '';
+      }
+    }
+    const off = weekend || !!holiday;
+    const hello = greetingFor(key, hm, holiday && !weekend ? 'holiday' : weekend);
     const tasks = cfg.show.tasks || cfg.show.dates ? load('tasks') : [];
-    const classes = cfg.show.classes && (cfg.weekendClasses || !weekend) ? classesOn(load('classes'), key) : [];
+    const classes = cfg.show.classes && (cfg.weekendClasses || !off) ? classesOn(load('classes'), key) : [];
     const list = cfg.show.tasks ? expandTasks(tasks, key, key).filter((t) => !isDone(t)).sort(compareTasks) : [];
     const overdue = cfg.show.tasks ? tasks.filter((t) => !isRepeating(t) && !isDone(t) && t.date && t.date < today).sort(compareTasks) : [];
     const events = cfg.show.events ? eventLines(key, key) : [];
@@ -1060,7 +1243,8 @@ function makeBot(ctx) {
     const place = settings.weatherPlace;
     if (cfg.show.weather && place && typeof ctx.weather === 'function') {
       try {
-        const data = parseWeather(ctx.weather(place));
+        const raw = ctx.weather(place);
+        const data = raw && Array.isArray(raw.days) ? raw : parseWeather(raw); // 網站上預覽時給的是整理好的
         // 天氣那一句也照設定的時間：早上說今天，晚上說明天（用那個地方的早上 8 點、晚上 8 點來算）
         const [y, mo, d] = today.split('-').map(Number);
         const at = data ? Date.UTC(y, mo - 1, d, evening ? 20 : 8) - (data.offset || 0) * 1000 : now;
@@ -1071,7 +1255,7 @@ function makeBot(ctx) {
     }
     const nEvents = events.filter((e) => typeof e !== 'string').length;
     const sum = daySummary(classes.length, list.length, nEvents, evening ? 0 : overdue.length);
-    const when = `${evening ? '明天' : '今天'} ${fmtShort(key)}（${WEEKDAYS[weekdayOf(key)]}）`;
+    const when = `${evening ? '明天' : '今天'} ${fmtShort(key)}（${WEEKDAYS[weekdayOf(key)]}）${holiday ? `・${holiday}` : ''}`;
     // 純文字（卡片送不出去時用，也是通知上那一行的來源）
     say(hello, `${when}：${sum}`);
     if (weather) say(`${weather.emoji} ${weather.text}`);
@@ -1093,12 +1277,38 @@ function makeBot(ctx) {
         ? [line(look, evening ? '明天沒有排事情，好好休息 🌙' : '今天沒有排事情，好好享受 🎉', { margin: 'none' }), ...extra]
         : dayBody(key, { classes, list, overdue: evening ? [] : overdue, events, extra, taskLabel: cfg.show.tasks ? (evening ? '明天要做的' : '今天要做的') : '' }, lim);
       if (body[0] && body[0].type === 'box' && body[0].margin === 'xl') body[0] = { ...body[0], margin: 'none' };
-      return bubble(look, {
-        head,
-        body,
-        foot: [button(look, '新增行程', sayAction('新增行程'), { primary: true }), button(look, '購物清單', sayAction('購物清單'))],
-      });
+      return bubble(look, { head, body });
     }), `${hello} ${when}：${sum}${weather ? `｜${weather.text}` : ''}`);
+  }
+
+  // ---------- 任務提醒 ----------
+  function reminderCard(it) {
+    const title = clip(it.title || '任務', 60);
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(it.date || '') ? it.date : today;
+    const mins = it.time && it.startAt ? Math.round((it.startAt - now) / 60000) : null;
+    let lead;
+    if (!it.time) lead = day === today ? '今天' : day === addDays(today, 1) ? '明天' : dayLabel(day, today);
+    else if (mins === null) lead = '快到了';
+    else if (mins <= 1) lead = '現在開始';
+    else if (mins < 60) lead = `${mins} 分鐘後`;
+    else if (mins < 24 * 60 && day === today) lead = `${Math.floor(mins / 60)} 小時${mins % 60 ? ` ${mins % 60} 分` : ''}後`;
+    else lead = day === addDays(today, 1) ? '明天' : dayLabel(day, today);
+    const when = it.time ? `${dayLabel(day, today)} ${it.time}${it.end ? `–${it.end}` : ''}` : `${dayLabel(day, today)}（整天）`;
+    const id = encodeURIComponent(String(it.id || ''));
+    const occ = it.occ ? `&occ=${it.occ}` : '';
+    say(`⏰ ${lead}：${title}`, `　${when}`);
+    setCard(bubble(look, {
+      art: 'slim',
+      body: [
+        tag(look, `⏰ ${lead}`, look.tapes[0], { first: true }),
+        ftext(title, { size: 'lg', weight: 'bold', color: look.ink, margin: 'md', wrap: true, maxLines: 4 }),
+        line(look, when),
+      ],
+      foot: [
+        button(look, '完成', postAction('完成', `a=done&id=${id}${occ}`, `完成「${clip(title, 20)}」`), { primary: true }),
+        button(look, '10 分鐘後再提醒', postAction('10 分鐘後再提醒', `a=snooze&id=${id}${occ}&m=10`, '10 分鐘後再提醒我')),
+      ],
+    }), `⏰ ${lead}：${title}（${when}）`);
   }
 
   // 7 天內的生日、重要日子（今天的排最前面）
@@ -1346,7 +1556,15 @@ function makeBot(ctx) {
     return true;
   }
 
-  const FLOWS = { event: eventStep, task: taskStep, taskmenu: menuStep, shopmenu: menuStep, shop: shopStep, money: moneyStep };
+  // 查詢：先問要找什麼
+  function searchStep(flow, text) {
+    if (isCommand(text)) return false;
+    endFlow();
+    search(text.slice(0, 40));
+    return true;
+  }
+
+  const FLOWS = { event: eventStep, task: taskStep, taskmenu: menuStep, shopmenu: menuStep, shop: shopStep, money: moneyStep, search: searchStep };
 
   // ---------- 看懂一句話 ----------
   const ROUTES = [
@@ -1396,8 +1614,10 @@ function makeBot(ctx) {
     [full('(?:這個月|本月|這月)?(?:花了?多少錢?|的?花費|的?記帳|的?支出|的?帳|用了多少錢?)|帳本|花費|支出|開銷|這個月|本月', ''), () => {
       showMoney(`${today.slice(0, 7)}-01`, today, `${Number(today.slice(5, 7))} 月（到今天）`);
     }],
+    [full('生日和重要日子|生日跟重要日子|重要日子和生日|快到的日子|生日和紀念日', ''), () => showDays()],
     [full('生日|誰生日|誰快生日|最近誰生日|朋友生日|生日清單|最近的生日|快到的生日|朋友', ''), () => showBirthdays()],
     [full('重要日子|重要的日子|倒數|倒數日|紀念日', ''), () => showDates()],
+    [/^(?:查詢|搜尋|查|找|搜|找東西|查東西)[!！?？。.\s]*$/, () => ask('search', 'q', {}, ['🔍 要找什麼？', '打一個詞就好，例如「牙醫」「房租」「小美」，任務、記帳、購物、課表、朋友都會找'])],
     [new RegExp(`^(?:查詢|搜尋|查|找|搜)${S}+(.+)$`), (m) => search(m[1].trim())],
     [new RegExp(`^(?:記帳|記一筆)${S}*([\\s\\S]+)$`), (m) => addMoney(m[1], { strict: true })],
     [/^(?:花了?|付了?|支出)(?=\s|\d|NT\$|\$|＄)\s*([\s\S]+)$/, (m) => addMoney(m[1], { strict: true })],
@@ -1465,6 +1685,7 @@ function makeBot(ctx) {
     route,
     act,
     morning: morningCard,
+    reminder: reminderCard,
     say,
     fail(msg) {
       setCard(null, '');

@@ -1657,11 +1657,40 @@ body.is-tl-dragging, body.is-tl-dragging * { cursor: grabbing !important; -webki
   .cal-mood { top: 2px; right: 2px; font-size: calc(11px * var(--fs)); }
 }
 
-/* ---------- 設定：LINE 的六格選單 ---------- */
+/* ---------- 設定：LINE 的選單（兩頁） ---------- */
 .line-menu { margin: 14px 0 6px; padding: 12px 14px; border: 2px dashed var(--line); border-radius: 18px; }
 .line-menu-title { margin: 0 0 4px; font-size: calc(15px * var(--fs)); }
 .line-menu-frame { margin: 8px 0; }
-.line-menu-preview { display: block; width: 100%; max-width: 420px; height: auto; border: 2px solid var(--line); border-radius: 14px; }
+.line-menu-pages { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; max-width: 760px; }
+.line-menu-page { margin: 0; }
+.line-menu-page figcaption { margin-top: 4px; text-align: center; font-size: calc(12.5px * var(--fs)); color: var(--ink-3); }
+.line-menu-preview { display: block; width: 100%; height: auto; border: 2px solid var(--line); border-radius: 14px; }
+/* 任務提醒 */
+.line-remind > .gs-toggle { margin: 8px 0 4px; font-weight: 600; }
+/* 這個月傳了幾則 */
+.line-quota { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+.line-quota-bar { flex: 0 0 120px; height: 8px; border-radius: 4px; background: var(--wash-2); overflow: hidden; }
+.line-quota-bar span { display: block; height: 100%; border-radius: 4px; background: var(--accent); }
+.line-quota.is-high .line-quota-bar span { background: var(--tag-red); }
+/* 每天的訊息的預覽：像 LINE 的聊天室 */
+.line-preview { margin-top: 14px; }
+.line-preview-label { margin: 0 0 6px; font-weight: 600; font-size: calc(14px * var(--fs)); }
+.line-chat { display: flex; align-items: flex-start; gap: 8px; padding: 14px 12px 16px; border-radius: 16px; background: #8ea6c8; overflow-x: auto; }
+.line-chat-pic { flex: none; width: 38px; height: 38px; display: grid; place-items: center; border-radius: 50%; background: #fff; }
+.line-chat-pic .mascot { width: 30px; height: 30px; }
+.line-chat-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.line-chat-name { font-size: 12px; color: #fff; }
+.fx-bubble { flex: none; max-width: 100%; border-radius: 17px; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif; line-height: 1.4; text-align: left; letter-spacing: 0; }
+.fx-block { display: flex; }
+.fx-box { display: flex; min-width: 0; box-sizing: border-box; }
+.fx-text { min-width: 0; }
+.fx-one { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fx-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+.fx-clamp { white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
+.fx-sep { flex: none; }
+.fx-img { flex: none; overflow: hidden; }
+.fx-img img { display: block; width: 100%; height: 100%; }
+.fx-plain { width: 260px; padding: 10px 12px; background: #fff; color: #111; font-size: 14px; white-space: pre-wrap; }
 /* 每天的訊息 */
 .line-morning > .gs-toggle { margin: 8px 0 4px; font-weight: 600; }
 .line-mo-time { max-width: 180px; margin-top: 10px; }

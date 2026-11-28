@@ -85,6 +85,7 @@ export const DEFAULT_SETTINGS = {
   timeZone: '',
   // 有沒有配對好 LINE 機器人（有的話，換了主題網站才去幫你換 LINE 選單的顏色；通行證不會存在這裡）
   lineOn: false,
+  lineRemind: false, // LINE 的任務提醒打開了沒（改了任務時，網站要不要通知 Apps Script）
 };
 
 // 重要日子的種類：倒數（一次性）、生日、紀念日（每年）、正數（從那天開始算第幾天）
@@ -390,6 +391,7 @@ export function normalizeSettings(raw = {}) {
     weatherPlace: place(s.weatherPlace),
     timeZone: zoneName(s.timeZone),
     lineOn: s.lineOn === true,
+    lineRemind: s.lineRemind === true,
   };
 }
 

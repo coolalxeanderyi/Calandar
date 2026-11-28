@@ -12,15 +12,42 @@ export const TAG_HEX = {
 
 // 深淺模式選「跟著系統」時，機器人不知道手機現在是不是深色模式，LINE 一律用淺色
 export const lineDark = (settings) => settings?.theme === 'dark';
-// 卡片和六格選單用的是哪一套顏色（換主題之後，這個字串會變）
+// 卡片和選單用的是哪一套顏色（換主題之後，這個字串會變）
 export const lookKey = (settings) => `${getTheme(settings?.palette).id}|${lineDark(settings) ? 'dark' : 'light'}`;
 
-export function lookOf(settings) {
+// 卡片最上面的主題橫幅（tools/build-line-art.mjs 畫的，放在網站的 line-art 資料夾）
+// 大的放在大卡片（有小日曆），細的放在小卡片；圖改了要把 ART_VERSION 加一，LINE 才會換新的
+export const ART_VERSION = 1;
+export const ART_SIZES = {
+  big: { width: 1000, height: 350, ratio: '20:7' },
+  slim: { width: 1000, height: 250, ratio: '4:1' },
+};
+// 網站的網址（例如 https://xxx.github.io/Calandar/）：只收 https，最後一定有 /
+export function siteBase(url) {
+  const m = /^(https:\/\/[a-z0-9.-]+(?::\d+)?\/[^?#\s"'<>]*)/i.exec(String(url || '').trim());
+  if (!m || m[1].length > 200) return '';
+  return m[1].endsWith('/') ? m[1] : m[1].replace(/[^/]*$/, '');
+}
+
+// 橫幅圖片放在哪裡：網站的網址；在自己電腦上試網站（http://localhost）時，網站上的預覽也看得到
+const artBase = (site) => {
+  const s = String(site || '');
+  if (/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\//i.test(s)) return s.replace(/[?#].*$/, '').replace(/[^/]*$/, '');
+  return siteBase(s);
+};
+
+export function lookOf(settings, site = '') {
   const theme = getTheme(settings?.palette);
   const dark = lineDark(settings);
   const c = dark ? theme.dark : theme.light;
   const tags = TAG_HEX[dark ? 'dark' : 'light'];
-  return { ...c, dark, key: lookKey(settings), tag: (id) => tags[id] || tags.blue };
+  return { ...c, dark, palette: theme.id, emoji: theme.emoji, key: lookKey(settings), site: artBase(site), tag: (id) => tags[id] || tags.blue };
+}
+
+export const artUrl = (look, size) => (look.site ? `${look.site}line-art/${look.palette}-${look.dark ? 'dark' : 'light'}-${size}.jpg?v=${ART_VERSION}` : '');
+export function banner(look, size = 'big') {
+  const url = artUrl(look, size);
+  return url ? { type: 'image', url, size: 'full', aspectRatio: ART_SIZES[size].ratio, aspectMode: 'cover' } : null;
 }
 
 // 兩個顏色混在一起（a 佔 t，0～1），用來做淡淡的底色（不用半透明，各種手機看起來都一樣）
@@ -110,20 +137,25 @@ export function tag(look, label, color, { first = false } = {}) {
   ], { alignItems: 'flex-start', margin: first ? 'none' : 'xl' });
 }
 
-// 卡片最上面：一小段紙膠帶、標題、副標題，下面可以再加幾行
-export function header(look, title, sub, extra = []) {
-  return box('vertical', [
-    box('vertical', [], { width: '44px', height: '8px', backgroundColor: look.tapes[0], cornerRadius: '3px' }),
-    text(title, { size: 'lg', weight: 'bold', color: look.ink, margin: 'md', wrap: true, maxLines: 3 }),
+// 卡片最上面：主題橫幅（知道網站網址的話）、標題、副標題，下面可以再加幾行
+// 沒有橫幅的時候，標題上面放一小段紙膠帶
+export function header(look, title, sub, extra = [], { art = 'big' } = {}) {
+  const img = art ? banner(look, art) : null;
+  const words = box('vertical', [
+    img ? null : box('vertical', [], { width: '44px', height: '8px', backgroundColor: look.tapes[0], cornerRadius: '3px' }),
+    text(title, { size: 'lg', weight: 'bold', color: look.ink, margin: img ? 'none' : 'md', wrap: true, maxLines: 3 }),
     sub ? text(sub, { size: 'sm', color: look.ink2, margin: 'xs', wrap: true }) : null,
     ...extra,
-  ], { paddingAll: '16px', paddingBottom: '14px' });
+  ], { paddingAll: '16px', paddingTop: img ? '12px' : '16px', paddingBottom: '14px' });
+  return img ? box('vertical', [img, words], { paddingAll: '0px' }) : words;
 }
 
-export function bubble(look, { head = null, body = [], foot = [], size = 'mega' }) {
+// head：header() 做的標題區；沒有標題的小卡片用 art 放一條細的橫幅
+export function bubble(look, { head = null, body = [], foot = [], size = 'mega', art = '' }) {
   const out = { type: 'bubble', size, styles: { body: { backgroundColor: look.paper } } };
-  if (head) {
-    out.header = head;
+  const strip = !head && art ? banner(look, art) : null;
+  if (head || strip) {
+    out.header = head || box('vertical', [strip], { paddingAll: '0px' });
     out.styles.header = { backgroundColor: look.accentSoft };
   }
   out.body = box('vertical', body.length ? body : [text('—', { size: 'xs' })], { paddingAll: '16px', paddingTop: head ? '14px' : '18px' });
@@ -163,6 +195,18 @@ export function timeRow(look, left, right, { tail = '' } = {}) {
     text(right, { flex: 1, size: 'sm', color: look.ink, wrap: true, maxLines: 2 }),
     tail ? text(tail, { flex: 0, size: 'sm', color: look.ink2, align: 'end' }) : null,
   ], { spacing: 'md', margin: 'sm' });
+}
+
+// 生日、重要日子：左邊圖示，中間名稱（下面一行小字），右邊還有幾天
+export function dayRow(look, emoji, title, sub, tail) {
+  return box('horizontal', [
+    text(emoji, { flex: 0, size: 'md' }),
+    box('vertical', [
+      text(title, { size: 'sm', weight: 'bold', color: look.ink, wrap: true, maxLines: 2 }),
+      sub ? text(sub, { size: 'xs', color: look.ink3, margin: 'xs', wrap: true, maxLines: 2 }) : null,
+    ], { flex: 1 }),
+    text(tail, { flex: 0, size: 'sm', weight: 'bold', color: look.accentText }),
+  ], { spacing: 'md', margin: 'md', alignItems: 'center' });
 }
 
 // 左邊名稱、右邊數值

@@ -144,20 +144,22 @@ export async function pingBridge({ url, key } = {}) {
   const data = await bridgeCall('ping', {}, { url, key, timeout: 60_000 });
   if (url) revoked.delete(url); // 重新連接
   else if (!bridgeOn()) return null; // 等回應的時候中斷連接或登出了
-  info = {
+  const fresh = {
     owner: `${store.state.user?.uid || ''}|${url || store.state.settings.gsUrl || ''}`,
     calendars: Array.isArray(data.calendars) ? data.calendars : [],
     plannerCalendarId: data.plannerCalendarId || '',
     version: Number(data.version) || 0,
     at: Date.now(),
   };
+  info = fresh;
   infoError = '';
-  writeJSON(INFO_KEY, info);
-  if (info.version >= CHANGES_VERSION) check.none = false; // 換成新版了
+  writeJSON(INFO_KEY, fresh);
+  if (fresh.version >= CHANGES_VERSION) check.none = false; // 換成新版了
   memo = new Map(); // 日曆的名稱和顏色可能變了
   emit();
   setTimeout(autoBackup, 0);
-  return info;
+  // 回傳剛問到的這一份（第一次連接時網址還沒存進設定，通知畫面時 info 可能會先被清掉）
+  return fresh;
 }
 
 // 打開設定或半天第一次用的時候，順便更新日曆清單
