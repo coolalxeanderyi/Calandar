@@ -740,6 +740,8 @@ input:focus, select:focus, textarea:focus { outline: 3px solid color-mix(in srgb
 .modal-foot-left, .modal-foot-right { display: flex; flex-wrap: wrap; gap: 8px; }
 .modal-foot-right { margin-left: auto; }
 .confirm-text { margin: 0; color: var(--ink-2); }
+.zone-changes { margin: 4px 0 8px; padding-left: 1.3em; }
+.zone-changes li + li { margin-top: 4px; }
 
 .manual-progress { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
 .manual-progress input[type="range"] { flex: 1; min-height: 0; padding: 0; border: 0; accent-color: var(--accent); }

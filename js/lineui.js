@@ -10,7 +10,7 @@ import { lookKey } from './lineflex.js';
 import { flexHtml } from './flexview.js';
 import { weatherFor } from './weather.js';
 import { mascot } from './mascot.js';
-import { plannerZone } from './zone.js';
+import { plannerZone, zoneCity } from './zone.js';
 import { menuImages, makePreview, previewFresh, previewUrls, MENU_PAGES } from './linemenu.js';
 
 export const LINE_VERSION = 4;
@@ -219,7 +219,7 @@ function morningStatus(saved) {
   const now = zoneNow(saved.zone || plannerZone(store.state.settings));
   if (now && saved.trigger !== null) {
     const tomorrow = saved.day === now.day || now.hm >= saved.time;
-    out.push(`<p class="hint">下一則：${tomorrow ? '明天' : '今天'} ${esc(saved.time.replace(/^0/, ''))}${saved.lastAt ? `，上次傳送：${esc(when(saved.lastAt))}` : ''}</p>`);
+    out.push(`<p class="hint">下一則：${tomorrow ? '明天' : '今天'} ${esc(saved.time.replace(/^0/, ''))}（${esc(zoneCity(saved.zone || plannerZone(store.state.settings)))}時間）${saved.lastAt ? `，上次傳送：${esc(when(saved.lastAt))}` : ''}</p>`);
   }
   if (saved.lastError) out.push(`<p class="gs-warn" role="status">最近一次的問題：${esc(saved.lastError)}</p>`);
   return out.join('');
@@ -241,6 +241,7 @@ function morningBlock(st) {
     <div class="field line-mo-time"><label for="line-mo-time">幾點傳</label><input type="time" id="line-mo-time" data-mo-time value="${esc(m.time)}" required></div>
     <fieldset class="field"><legend>要放哪些內容</legend><div class="gs-cal-list">${items}</div></fieldset>
     <p class="hint">時間到之後 5 分鐘內會傳到；設在晚上 6 點以後，會改傳明天的安排。一天 1 則，一個月大約 30 則，在 LINE 每月免費的 200 則以內。</p>
+    <p class="hint">時間照計劃版的時區：現在是${esc(zoneCity(plannerZone(store.state.settings)))}時間（在上面「Google 日曆」的「行程的時區」改）。到了別的國家，網站會問你要不要換成當地時間。</p>
     <div class="btn-row">
       <button type="button" class="btn small primary" data-mo-save${ui.busy ? ' disabled' : ''}>${icon('check')}${ui.moDirty ? '儲存' : '已儲存'}</button>
       <button type="button" class="btn small" data-mo-test${ui.busy ? ' disabled' : ''}>現在傳一則試試看</button>
@@ -307,7 +308,7 @@ function remindBlock(st) {
   return `<div class="line-menu line-remind">
     <h4 class="line-menu-title">任務提醒</h4>
     <label class="gs-toggle"><input type="checkbox" data-rm-on${r.on ? ' checked' : ''}${ui.busy ? ' disabled' : ''}><span>任務的時間快到了，在 LINE 提醒我</span></label>
-    <p class="hint">照每個任務自己的「提醒」設定：有時間的任務預設前 10 分鐘；整天的任務要在任務裡選「前一天晚上 9 點」才會提醒；選「不提醒」的不會傳。每 5 分鐘看一次，所以可能晚幾分鐘。卡片上可以直接按「完成」或「10 分鐘後再提醒」。每一則提醒都算在每月的則數裡。</p>
+    <p class="hint">照每個任務自己的「提醒」設定：有時間的任務預設前 10 分鐘；整天的任務要在任務裡選「前一天晚上 9 點」才會提醒；選「不提醒」的不會傳。每 5 分鐘看一次，所以可能晚幾分鐘。卡片上可以直接按「完成」或「10 分鐘後再提醒」。每一則提醒都算在每月的則數裡。時間跟每天的訊息一樣，照計劃版的時區（現在是${esc(zoneCity(plannerZone(store.state.settings)))}時間）。</p>
     ${out.join('')}
   </div>`;
 }

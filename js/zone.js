@@ -120,9 +120,9 @@ function skipped(device, planner) {
   }
 }
 
-// 這台裝置的時區跟計劃版的不一樣：只有放進 Google 日曆時才有影響，才需要問
+// 這台裝置的時區跟計劃版的不一樣：有放進 Google 日曆、或有用 LINE 機器人（每天的訊息、任務提醒、機器人說的「今天」）才有影響，才需要問
 export function zoneMismatch(settings) {
-  if (!settings?.gcalOn || !validZone(settings.timeZone)) return null;
+  if (!(settings?.gcalOn || settings?.lineOn) || !validZone(settings.timeZone)) return null;
   const device = deviceZone();
   const planner = settings.timeZone;
   if (sameClock(device, planner) || skipped(device, planner)) return null;
