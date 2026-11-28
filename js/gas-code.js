@@ -5,12 +5,13 @@
 // 真的要改這裡的程式時，把 SCRIPT_VERSION 加一，設定裡會提醒使用者更新。
 import { BOT_SOURCE } from './linebot-bundle.js';
 
-export const SCRIPT_VERSION = 7;
+export const SCRIPT_VERSION = 8;
 
 // 第 4 版起有 LINE 機器人：它的大腦（js/linebot.js 打包好的）接在程式碼最後面
 // 第 5 版：LINE 的六格選單、一題一題問（日期、時間選擇器）
 // 第 6 版：圖文卡片（卡片上的按鈕）、每天自動傳訊息（要多一個「在你不在時執行」的權限）
 // 第 7 版：兩頁選單（分頁切換）、卡片的主題橫幅、任務提醒、國定假日不放課表、這個月已經傳了幾則
+// 第 8 版：所有的回覆都是圖文卡片（一題一題問、說明、配對、出錯也是）
 export function scriptCode(key) {
   const head = TEMPLATE.replace('__PLANNER_KEY__', key).replace('__VERSION__', String(SCRIPT_VERSION));
   return `${head}\n// ---------- LINE 機器人的大腦（自動產生，跟計劃版網站用同一套解析，不用看懂） ----------\nvar matchMedia = function () { return { matches: false, addEventListener: function () {}, removeEventListener: function () {} }; };\n${BOT_SOURCE}\n`;
@@ -482,8 +483,16 @@ function lineReply_(replyToken, out) {
   }
 }
 
+// Apps Script 自己要回的話（配對、出錯、再提醒…）也做成卡片：顏色用上次讀到的主題（不用再讀一次資料）
+function lookCtx_() {
+  return { settings: json_(prop_('lineLook')), site: prop_('siteUrl'), now: Date.now() };
+}
+function rememberLook_(settings) {
+  var look = JSON.stringify({ palette: String(settings.palette || ''), theme: String(settings.theme || '') });
+  if (look !== prop_('lineLook')) props_().setProperty('lineLook', look);
+}
 function lineSay_(replyToken, text, quick) {
-  lineReply_(replyToken, { reply: text, quick: quick || [] });
+  lineReply_(replyToken, PlannerBot.textReply(lookCtx_(), text, quick || []));
 }
 
 // 主動傳訊息（每天的訊息）：同一則用同一個 retryKey，網路斷掉重送時 LINE 不會傳兩次
@@ -806,6 +815,7 @@ function morningSend_(cfg, retryKey, opts) {
   var problem = '';
   try {
     var settings = fsGet_('meta/settings') || {};
+    rememberLook_(settings);
     out = PlannerBot.morning({
       today: t.day,
       now: t.now.getTime(),
@@ -824,9 +834,9 @@ function morningSend_(cfg, retryKey, opts) {
       props_().setProperty('morningError', ('讀不到計劃版的資料，等一下會再試：' + problem).slice(0, 300));
       return { ok: false, code: 0, retry: true, message: problem };
     }
-    out = { reply: /firebase-auth/.test(problem)
-      ? '早安！今天的安排讀不到：計劃版的登入過期了。請打開計劃版 → 設定 → LINE 機器人，按「重新連接」。'
-      : '早安！今天的安排讀不到：' + problem.slice(0, 120), quick: [] };
+    out = PlannerBot.textReply(lookCtx_(), /firebase-auth/.test(problem)
+      ? '早安！今天的安排讀不到\n計劃版的登入過期了：請打開計劃版 → 設定 → LINE 機器人，按「重新連接」。'
+      : '早安！今天的安排讀不到\n' + problem.slice(0, 120), []);
   }
   var res = linePush_(lineMessage_(out), retryKey);
   if (!res.ok && res.code === 400 && out.flex) {
@@ -1083,7 +1093,7 @@ function lineReset_() {
     // 還沒允許「在你不在時執行」：本來就沒有鬧鐘
   }
   ['lineToken', 'lineBot', 'lineKey', 'lineUser', 'lineUserName', 'linePair', 'lineState', 'lineError', 'lineLastAt', 'lineMenu', 'lineMenu2', 'lineMenuAt', 'lineMenuKey',
-    'morning', 'morningDay', 'morningAt', 'morningError', 'morningRetry', 'remind', 'remindAt', 'remindError', 'remindSent', 'remindSnooze', 'siteUrl',
+    'morning', 'morningDay', 'morningAt', 'morningError', 'morningRetry', 'remind', 'remindAt', 'remindError', 'remindSent', 'remindSnooze', 'siteUrl', 'lineLook',
     'fbProject', 'fbApiKey', 'fbUid', 'fbRefresh'].forEach(function (k) {
     p.deleteProperty(k);
   });
@@ -1119,7 +1129,7 @@ function lineEvent_(ev) {
   var user = ev.source.userId;
   var owner = prop_('lineUser');
   if (ev.type === 'follow') {
-    lineSay_(ev.replyToken, owner === user ? '歡迎回來！傳「說明」看看我會做什麼。' : '嗨！我是你的外接大腦小幫手 🗓️\n要先配對：到計劃版的「設定 → LINE 機器人」，把 6 位數的配對碼傳給我。');
+    lineSay_(ev.replyToken, owner === user ? '歡迎回來！\n傳「說明」看看我會做什麼。' : '嗨！我是你的外接大腦小幫手 🗓️\n要先配對：到計劃版的「設定 → LINE 機器人」，把 6 位數的配對碼傳給我。');
     return;
   }
   // 按了日期、時間選擇器，或卡片上的按鈕（完成、買好了）：LINE 送來的是 postback
@@ -1135,7 +1145,7 @@ function lineEvent_(ev) {
     return;
   }
   if (!pb && ev.message.type !== 'text') {
-    lineSay_(ev.replyToken, '我現在只看得懂文字喔。傳「說明」看看可以做什麼。');
+    lineSay_(ev.replyToken, '我現在只看得懂文字喔\n傳「說明」看看可以做什麼。', ['說明']);
     return;
   }
   lineApi_('post', '/chat/loading/start', { chatId: user, loadingSeconds: 10 });
@@ -1157,9 +1167,9 @@ function lineEvent_(ev) {
   } catch (err) {
     var msg = message_(err);
     props_().setProperty('lineError', msg.slice(0, 300));
-    out = { reply: /firebase-auth/.test(msg)
-      ? '連不上計劃版的資料（登入過期了）。請打開計劃版 → 設定 → LINE 機器人，按「重新連接」。'
-      : '剛剛出了點問題，這次沒有存到：' + msg.slice(0, 120), quick: [] };
+    out = PlannerBot.textReply(lookCtx_(), /firebase-auth/.test(msg)
+      ? '連不上計劃版的資料（登入過期了）\n請打開計劃版 → 設定 → LINE 機器人，按「重新連接」。'
+      : '剛剛出了點問題，這次沒有存到\n' + msg.slice(0, 120), []);
   }
   props_().setProperty('lineLastAt', String(Date.now()));
   lineReply_(ev.replyToken, out);
@@ -1175,19 +1185,19 @@ function linePairing_(ev, user, text) {
     p.setProperty('lineUserName', prof.ok ? String(prof.body.displayName || '') : '');
     p.deleteProperty('linePair');
     p.deleteProperty('lineState');
-    lineSay_(ev.replyToken, '配對好了！🎉 之後傳給我的東西都會存進你的計劃版。\n\n' + PlannerBot.HELP, ['今天', '說明']);
+    lineReply_(ev.replyToken, PlannerBot.helpReply(lookCtx_(), '配對好了！🎉 之後傳給我的東西都會存進你的計劃版', ['今天', '說明']));
     return;
   }
   if (pair && /^\d{6}$/.test(code)) {
     pair.tries = (pair.tries || 0) + 1;
     if (pair.tries >= 5) props_().deleteProperty('linePair'); // 猜太多次：這組作廢，請重新產生
     else props_().setProperty('linePair', JSON.stringify(pair));
-    lineSay_(ev.replyToken, pair.tries >= 5 ? '配對碼錯太多次了，請在計劃版重新產生一組。' : '配對碼不對，請再看一次計劃版上的 6 位數字。');
+    lineSay_(ev.replyToken, pair.tries >= 5 ? '配對碼錯太多次了\n請在計劃版重新產生一組。' : '配對碼不對\n請再看一次計劃版上的 6 位數字。');
     return;
   }
   lineSay_(ev.replyToken, prop_('lineUser')
     ? '這是私人的機器人，只回覆主人喔。'
-    : '還沒配對：到計劃版的「設定 → LINE 機器人」，按「產生配對碼」，再把 6 位數字傳給我。');
+    : '還沒配對\n到計劃版的「設定 → LINE 機器人」，按「產生配對碼」，再把 6 位數字傳給我。');
 }
 
 // 時區：計劃版設定裡指定的 → 網站上次告訴這裡的（每天的訊息的設定）→ Apps Script 自己的
@@ -1209,6 +1219,7 @@ function zoneOf_(settings) {
 // input：一句話、選擇器選好的 { pick: { date } }、{ pick: { time } }，或卡片上的按鈕 { act: 'a=done&id=…' }
 function botHandle_(input) {
   var settings = fsGet_('meta/settings') || {};
+  rememberLook_(settings);
   var zone = zoneOf_(settings);
   var state = json_(prop_('lineState'));
   var out = PlannerBot.handle(input, {

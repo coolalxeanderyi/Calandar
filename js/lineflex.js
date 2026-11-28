@@ -45,9 +45,11 @@ export function lookOf(settings, site = '') {
 }
 
 export const artUrl = (look, size) => (look.site ? `${look.site}line-art/${look.palette}-${look.dark ? 'dark' : 'light'}-${size}.jpg?v=${ART_VERSION}` : '');
+// size：big（大卡片，有小日曆）、slim（小卡片）、strip（很短的卡片：細的那張再裁短一點）
 export function banner(look, size = 'big') {
-  const url = artUrl(look, size);
-  return url ? { type: 'image', url, size: 'full', aspectRatio: ART_SIZES[size].ratio, aspectMode: 'cover' } : null;
+  const file = size === 'strip' ? 'slim' : size;
+  const url = ART_SIZES[file] ? artUrl(look, file) : '';
+  return url ? { type: 'image', url, size: 'full', aspectRatio: size === 'strip' ? '6:1' : ART_SIZES[file].ratio, aspectMode: 'cover' } : null;
 }
 
 // 兩個顏色混在一起（a 佔 t，0～1），用來做淡淡的底色（不用半透明，各種手機看起來都一樣）
@@ -165,6 +167,67 @@ export function bubble(look, { head = null, body = [], foot = [], size = 'mega',
     out.styles.footer = { backgroundColor: look.paper };
   }
   return out;
+}
+
+// ---------- 純文字的回覆也做成卡片 ----------
+// 第一行是標題（粗體），其他行照順序放；「　」開頭的是補充說明（小字），空行是分段。
+// label：上面的小標籤（例如一題一題問的時候「💰 記帳」）；第一行剛好就是標籤的話，就不重複
+// 短的（標題加兩行以內）用很細的橫幅，長的用細的橫幅
+// 拆出標題和其他行（標題前面如果已經寫了標籤，例如「💰 記帳：支出還是收入？」，就把標籤拿掉）
+export function splitTitle(raw, label = '') {
+  const rows = String(raw || '').replace(/\r/g, '').split('\n').map((r) => r.replace(/\s+$/, ''));
+  while (rows.length && !rows[0].trim()) rows.shift();
+  let title = (rows.shift() || '…').trim();
+  if (label && title === label.trim() && rows.some((r) => r.trim())) {
+    while (rows.length && !rows[0].trim()) rows.shift();
+    title = rows.shift().trim();
+  } else if (label && title.startsWith(label.trim())) {
+    title = title.slice(label.trim().length).replace(/^[：:\s]+/, '') || title;
+  }
+  return { title, rows };
+}
+
+export function textBubble(look, raw, { label = '' } = {}) {
+  const { title, rows } = splitTitle(raw, label);
+  const filled = rows.filter((r) => r.trim()).length;
+  const make = (max) => {
+    const body = [];
+    if (label) body.push(tag(look, label, look.tapes[0], { first: true }));
+    body.push(text(clipText(title, 120), { size: 'md', weight: 'bold', color: look.ink, wrap: true, margin: label ? 'md' : 'none' }));
+    let gap = 'sm';
+    let n = 0;
+    for (const r of rows) {
+      if (!r.trim()) {
+        gap = 'lg';
+        continue;
+      }
+      if (n >= max) {
+        body.push(note(look, '…還有更多，到計劃版上看'));
+        break;
+      }
+      const sub = /^[　\s]/.test(r);
+      body.push(text(clipText(r.trim(), 160), sub ? { size: 'xs', color: look.ink3, margin: 'xs', wrap: true } : { size: 'sm', color: look.ink2, margin: gap, wrap: true }));
+      gap = 'sm';
+      n++;
+    }
+    return bubble(look, { art: filled <= 2 ? 'strip' : 'slim', body });
+  };
+  for (const max of [40, 24, 14, 8, 4]) {
+    const b = make(max);
+    if (byteSize(b) <= MAX_BYTES) return b;
+  }
+  return make(2);
+}
+
+// 說明卡片的一列：左邊表情符號，右邊例子（粗體）和說明（小字）
+export function helpRow(look, emoji, main, sub = '') {
+  return box('horizontal', [
+    text(emoji, { flex: 0, size: 'sm' }),
+    box('vertical', [
+      text(main, { size: 'sm', weight: 'bold', color: look.ink, wrap: true }),
+      sub ? text(sub, { size: 'xs', color: look.ink3, margin: 'xs', wrap: true }) : null,
+    ], { flex: 1 }),
+  ], { spacing: 'md', margin: 'md' });
 }
 
 // ---------- 一列一列的內容 ----------

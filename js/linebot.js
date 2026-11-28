@@ -18,7 +18,7 @@ import { friendFor, mergeResponse } from './forms.js';
 import { parseWeather, weatherLine } from './weather.js';
 import {
   lookOf, bubble, header, tag, taskRow, classRow, timeRow, kvRow, dayRow, note, line, bar, button, mix, separator,
-  sayAction, postAction, text as ftext, fit, FIT_STEPS,
+  sayAction, postAction, text as ftext, fit, FIT_STEPS, textBubble, splitTitle, helpRow,
 } from './lineflex.js';
 
 export { weatherUrl } from './weather.js'; // Apps Script 問天氣用的網址（跟網站一樣）
@@ -49,6 +49,8 @@ export const MENU_MORE = [
   { key: 'help', label: '說明', text: '說明', emoji: '❓' },
 ];
 const MENU_TEXTS = new Set([...MENU, ...MENU_MORE].map((m) => m.text));
+// 一題一題問的時候，卡片上面的小標籤
+const FLOW_LABEL = { event: '📅 新增行程', task: '✏️ 新增任務', money: '💰 記帳', shop: '🛒 購物清單', search: '🔍 查詢' };
 const CANCEL = { label: '取消', text: '不記了' };
 
 export const HELP = [
@@ -203,6 +205,22 @@ export function morning(ctx, cfg) {
   } catch (err) {
     bot.fail(`早安！今天的安排整理不出來：${err && err.message ? err.message : err}`);
   }
+  return bot.result();
+}
+
+// Apps Script 自己要回的話（配對、出錯、再提醒…）：也做成卡片。ctx 只要 { settings, site }
+export function textReply(ctx, raw, quick = []) {
+  const bot = makeBot({ today: '', state: {}, load: () => [], newId: () => '', ...ctx });
+  bot.say(String(raw || ''));
+  bot.setQuick(quick);
+  return bot.result();
+}
+
+// 說明卡片（intro：放在最上面的一句話，例如剛配對好）
+export function helpReply(ctx, intro = '', quick = []) {
+  const bot = makeBot({ today: '', state: {}, load: () => [], newId: () => '', ...ctx });
+  bot.help(intro);
+  bot.setQuick(quick);
   return bot.result();
 }
 
@@ -1067,9 +1085,9 @@ function makeBot(ctx) {
       return;
     }
     say('🎂 生日和重要日子');
-    if (births.length) say('', '接下來 60 天的生日', ...births.map((r) => r.line));
     if (others.length) say('', '重要日子', ...others.map((r) => r.line));
-    daysCard('🎂 生日和重要日子', [{ label: '🎂 接下來的生日', rows: births }, { label: '⏳ 重要日子', rows: others }]);
+    if (births.length) say('', '接下來 60 天的生日', ...births.map((r) => r.line));
+    daysCard('🎂 生日和重要日子', [{ label: '⏳ 重要日子', rows: others }, { label: '🎂 接下來的生日', rows: births }]);
   }
 
   function addDate(raw, prefix) {
@@ -1309,6 +1327,37 @@ function makeBot(ctx) {
         button(look, '10 分鐘後再提醒', postAction('10 分鐘後再提醒', `a=snooze&id=${id}${occ}&m=10`, '10 分鐘後再提醒我')),
       ],
     }), `⏰ ${lead}：${title}（${when}）`);
+  }
+
+  // ---------- 說明 ----------
+  function showHelp(intro = '') {
+    say(...(intro ? [intro, ''] : []), HELP);
+    const sec = (label, i, rows) => [tag(look, label, look.tapes[i % 4], { first: i === 0 }), ...rows.map((r) => helpRow(look, ...r))];
+    setCard(bubble(look, {
+      head: header(look, intro || '我是你的外接大腦小幫手 🗓️', '按下面的選單，我會一題一題問你；也可以直接打一句話'),
+      body: [
+        ...sec('✏️ 一句話就記下來', 0, [
+          ['📝', '明天下午3點 家教課', '變成任務；可以加「!高」「#標籤」'],
+          ['💰', '記帳 午餐 120', '收入：收入 家教 2000'],
+          ['🛒', '買 牛奶、蛋 x2', '加進購物清單'],
+          ['🎂', '朋友 小美 3/14 喜歡貓', '記朋友的生日'],
+          ['⏳', '倒數 12/20 回台灣', '加重要日子'],
+        ]),
+        ...sec('🔍 問我', 1, [
+          ['📅', '今天、明天、這週、待辦', '也會列出課表的課和 Google 日曆的行程'],
+          ['📚', '課表、今天的課', ''],
+          ['📊', '這個月花多少、今天花多少', ''],
+          ['🎂', '生日和重要日子', ''],
+          ['🔍', '查 牙醫', '任務、記帳、購物、課表、朋友都會找'],
+        ]),
+        ...sec('👆 其他', 2, [
+          ['✅', '按卡片上的「完成」，或打「完成 1」', ''],
+          ['↩️', '復原', '取消剛剛那一筆'],
+          ['✋', '取消', '問到一半不想記了'],
+        ]),
+        note(look, '⏰ 每天的訊息、任務提醒：在計劃版「設定 → LINE 機器人」打開', { margin: 'xl' }),
+      ],
+    }), intro ? `${intro} 傳「說明」可以再看一次怎麼用` : '我是你的外接大腦小幫手：可以這樣用');
   }
 
   // 7 天內的生日、重要日子（今天的排最前面）
@@ -1568,7 +1617,7 @@ function makeBot(ctx) {
 
   // ---------- 看懂一句話 ----------
   const ROUTES = [
-    [/^(?:說明|幫助|help|指令|怎麼用|使用說明|功能|你會什麼|\?|？|hi|hello|嗨|哈囉|你好|安安)[!！。.~～\s]*$/i, () => say(HELP)],
+    [/^(?:說明|幫助|help|指令|怎麼用|使用說明|功能|你會什麼|\?|？|hi|hello|嗨|哈囉|你好|安安)[!！。.~～\s]*$/i, () => showHelp()],
     [/^(?:復原|取消|收回|撤銷|undo|剛剛那筆不要|剛剛那個不要)[!！。.\s]*$/i, () => undoLast()],
     [/^(?:不記了|不用了|算了|不要了)[!！。.\s]*$/, () => say('好 👌')],
     [/^(?:新增行程|加行程|排行程|新行程|新增活動)(?:\s+([\s\S]+))?$/, (m) => eventStart((m[1] || '').trim())],
@@ -1663,7 +1712,7 @@ function makeBot(ctx) {
       return;
     }
     if (!text) {
-      say(HELP);
+      showHelp();
       return;
     }
     // 剛看過清單：直接打號碼就是完成
@@ -1681,26 +1730,42 @@ function makeBot(ctx) {
     addTask(text);
   }
 
+  // 每一則回覆都是卡片：沒有特別設計的，就把文字排成卡片（一題一題問的時候，上面放是哪一種）
+  function autoCard(reply) {
+    const flow = state.flow && state.flow.at === now ? FLOW_LABEL[state.flow.kind] || '' : '';
+    const { title } = splitTitle(reply, flow);
+    return { flex: textBubble(look, reply, { label: flow }), alt: flow && title !== flow ? `${flow}：${title}` : title };
+  }
+
   return {
     route,
     act,
     morning: morningCard,
     reminder: reminderCard,
+    help: showHelp,
     say,
+    setQuick(q) {
+      quick = (q || []).slice();
+      cardQuick = quick.slice();
+    },
     fail(msg) {
       setCard(null, '');
       say(msg);
       quick = [];
     },
     // quick：跟著這則訊息的快速按鈕；textQuick：卡片送不出去、改傳純文字時用的
-    result: () => ({
-      reply: lines.join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 4900),
-      quick: (card ? cardQuick : quick).slice(0, 13),
-      textQuick: quick.slice(0, 13),
-      flex: card,
-      alt: card ? alt : '',
-      writes,
-      state,
-    }),
+    result: () => {
+      const reply = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 4900);
+      const auto = !card && reply ? autoCard(reply) : null;
+      return {
+        reply,
+        quick: (card ? cardQuick : quick).slice(0, 13),
+        textQuick: quick.slice(0, 13),
+        flex: card || (auto ? auto.flex : null),
+        alt: card ? alt : auto ? auto.alt : '',
+        writes,
+        state,
+      };
+    },
   };
 }
