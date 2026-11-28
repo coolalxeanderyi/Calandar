@@ -2,10 +2,10 @@
 import { DELETE, isPlainObject } from './utils.js';
 
 const STORE_KEY = 'planner.v1.demo';
-const COLS = ['tasks', 'goals', 'habits', 'reviews', 'journal', 'shopping', 'ledger', 'dates', 'friends'];
+const COLS = ['tasks', 'goals', 'habits', 'reviews', 'journal', 'shopping', 'ledger', 'dates', 'friends', 'classes'];
 
 function emptyData() {
-  return { tasks: {}, goals: {}, habits: {}, reviews: {}, journal: {}, shopping: {}, ledger: {}, dates: {}, friends: {}, settings: {} };
+  return { tasks: {}, goals: {}, habits: {}, reviews: {}, journal: {}, shopping: {}, ledger: {}, dates: {}, friends: {}, classes: {}, settings: {} };
 }
 
 export function readLocalData() {

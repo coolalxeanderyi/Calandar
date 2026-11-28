@@ -1,7 +1,7 @@
 // 設定：外觀（標題、圖示、配色主題、深淺模式、字體大小、每週開始日、封面）、天氣、Google 日曆、備份、帳號
 import { esc, downloadFile, todayKey } from './utils.js';
 import { icon, openModal, confirmDialog, toast } from './ui.js';
-import { store } from './store.js';
+import { store, COLLECTIONS } from './store.js';
 import { segRadio } from './components.js';
 import { COVER_STYLES, coverSVG, randomSeed } from './covers.js';
 import { mascot } from './mascot.js';
@@ -12,7 +12,7 @@ import {
   bridgeOn, pingBridge, refreshInfo, checkScriptUrl, newKey, externalState, pickerCalendars, onExternalChange, reloadExternal,
 } from './gsync.js';
 import { scriptCode, SCRIPT_VERSION } from './gas-code.js';
-import { lineSection, bindLine, repaintLine, needsLineUpdate } from './lineui.js';
+import { lineSection, bindLine, repaintLine, needsLineUpdate, MENU_VERSION } from './lineui.js';
 import { backupNow, backupState, onBackupChange, BACKUP_VERSION, CHANGES_VERSION } from './gsync.js';
 import { allTags, tagVar, colorName, ensureTags, renameTag, cycleTagColor, deleteTag, MAX_TAGS } from './tags.js';
 import { FONT_SIZES, fontScale, setFontScale } from './fontsize.js';
@@ -368,7 +368,7 @@ export function openSettings(env, { focus } = {}) {
           toast('這個檔案不是計劃版的備份檔，請選擇「匯出備份」產生的 JSON 檔。', { tone: 'error', duration: 6000 });
           return;
         }
-        const n = ['tasks', 'goals', 'habits'].reduce((sum, c) => sum + (Array.isArray(json[c]) ? json[c].length : 0), 0);
+        const n = COLLECTIONS.reduce((sum, c) => sum + (Array.isArray(json[c]) ? json[c].length : 0), 0);
         const ok = await confirmDialog(`備份檔裡有 ${n} 筆資料。相同的項目會被備份檔的內容取代，其他資料不受影響。`, {
           title: '匯入備份？',
           confirmLabel: '匯入',
@@ -762,7 +762,7 @@ function bridgeStatus() {
     : `<p class="hint">${ext.infoError ? esc(ext.infoError) : '正在讀取你的日曆清單…'}</p>`;
   return `
     <p class="settings-text gs-on">${icon('check')}已連接，會自動同步。</p>
-    ${ext.version && ext.version < SCRIPT_VERSION ? `<p class="gs-warn" role="status">Apps Script 裡的程式有新版本了${ext.version < CHANGES_VERSION ? '：換成新的之後，你在 Google 日曆改了行程，這裡大約 30 秒內就會更新（現在要等 2 分鐘）' : ''}。請照下面「更新 Apps Script」的步驟換成新的程式碼。</p>` : ''}
+    ${ext.version && ext.version < SCRIPT_VERSION ? `<p class="gs-warn" role="status">Apps Script 裡的程式有新版本了${ext.version < CHANGES_VERSION ? '：換成新的之後，你在 Google 日曆改了行程，這裡大約 30 秒內就會更新（現在要等 2 分鐘）' : ext.version < MENU_VERSION ? '：換成新的之後，LINE 機器人會有六格選單，按了會一題一題問你' : ''}。請照下面「更新 Apps Script」的步驟換成新的程式碼。</p>` : ''}
     ${ext.version >= CHANGES_VERSION ? '<p class="hint gs-live">你在 Google 日曆新增、修改或刪掉行程，計劃版開著的時候大約 30 秒內就會更新；切回計劃版時會馬上檢查。</p>' : ''}
     <fieldset class="field gs-cals"><legend>在計劃版顯示這些日曆的行程</legend>
       ${calList}

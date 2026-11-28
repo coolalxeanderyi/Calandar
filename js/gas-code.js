@@ -5,9 +5,10 @@
 // 真的要改這裡的程式時，把 SCRIPT_VERSION 加一，設定裡會提醒使用者更新。
 import { BOT_SOURCE } from './linebot-bundle.js';
 
-export const SCRIPT_VERSION = 4;
+export const SCRIPT_VERSION = 5;
 
 // 第 4 版起有 LINE 機器人：它的大腦（js/linebot.js 打包好的）接在程式碼最後面
+// 第 5 版：LINE 的六格選單、一題一題問（日期、時間選擇器）
 export function scriptCode(key) {
   const head = TEMPLATE.replace('__PLANNER_KEY__', key).replace('__VERSION__', String(SCRIPT_VERSION));
   return `${head}\n// ---------- LINE 機器人的大腦（自動產生，跟計劃版網站用同一套解析，不用看懂） ----------\nvar matchMedia = function () { return { matches: false, addEventListener: function () {}, removeEventListener: function () {} }; };\n${BOT_SOURCE}\n`;
@@ -22,6 +23,7 @@ const TEMPLATE = String.raw`/**
  *     你在 Google 日曆新增、修改或刪掉行程，計劃版開著的時候大約 30 秒內就會跟著更新
  *   - 每天把計劃版的資料備份一份到你的 Google 雲端硬碟（「計劃版備份」資料夾，留最近 30 份）
  *   - LINE 機器人（要另外設定）：在 LINE 傳訊息就能新增任務、記帳、購物清單，也能問「今天要做什麼」
+ *     下面有六格選單，按「新增行程」「記帳」會一題一題問你
  *
  * 它在你自己的 Google 帳號裡執行，只有知道下面那組密碼的計劃版能使用它。
  * 不要把這段程式、密碼和部署後的網址給別人。
@@ -82,6 +84,8 @@ function route_(req) {
   if (req.action === 'lineStatus') return lineStatus_();
   if (req.action === 'linePair') return linePair_();
   if (req.action === 'lineReset') return lineReset_();
+  if (req.action === 'lineMenu') return lineMenu_(req);
+  if (req.action === 'lineMenuOff') return lineMenuOff_();
   return { ok: false, error: 'bad-action' };
 }
 
@@ -404,6 +408,7 @@ function differs_(want, have) {
 // 想查的事也在這裡讀你的資料回答你。只有配對過的 LINE 帳號（你自己）能用；
 // LINE 呼叫這裡時，網址後面帶著一組只有這裡知道的密碼（LINE 的設定頁看得到，不要給別人）。
 var LINE_API = 'https://api.line.me/v2/bot';
+var LINE_DATA_API = 'https://api-data.line.me/v2/bot';
 var FIRESTORE = 'https://firestore.googleapis.com/v1';
 var SECURE_TOKEN = 'https://securetoken.googleapis.com/v1/token';
 var PAIR_MINUTES = 15;
@@ -441,12 +446,20 @@ function lineApi_(method, path, body, token) {
 function lineReply_(replyToken, text, quick) {
   if (!replyToken) return;
   var msg = { type: 'text', text: String(text || '').slice(0, 4900) || '…' };
-  if (quick && quick.length) {
-    msg.quickReply = { items: quick.slice(0, 13).map(function (q) {
-      return { type: 'action', action: { type: 'message', label: String(q).slice(0, 20), text: String(q) } };
-    }) };
-  }
+  if (quick && quick.length) msg.quickReply = { items: quick.slice(0, 13).map(quickItem_) };
   lineApi_('post', '/message/reply', { replyToken: replyToken, messages: [msg] });
+}
+
+// 訊息下面的按鈕：一句話（按了就送出），或日期、時間選擇器（選好會回到這裡的 postback）
+function quickItem_(q) {
+  if (q && typeof q === 'object' && q.pick) {
+    var a = { type: 'datetimepicker', label: String(q.label || '選擇').slice(0, 20), data: String(q.data || 'pick=' + q.pick), mode: q.pick === 'time' ? 'time' : 'date' };
+    if (q.initial) a.initial = String(q.initial);
+    return { type: 'action', action: a };
+  }
+  var label = typeof q === 'object' && q ? String(q.label || q.text || '') : String(q);
+  var text = typeof q === 'object' && q ? String(q.text || q.label || '') : String(q);
+  return { type: 'action', action: { type: 'message', label: label.slice(0, 20), text: text } };
 }
 
 function lineBot_() {
@@ -508,7 +521,64 @@ function lineStatus_() {
     pair: pair ? { code: pair.code, exp: pair.exp } : null,
     lastAt: Number(prop_('lineLastAt')) || 0,
     lastError: prop_('lineError'),
+    menu: !!prop_('lineMenu'),
+    menuAt: Number(prop_('lineMenuAt')) || 0,
   };
+}
+
+// ---------- LINE 的六格選單 ----------
+// 圖是計劃版在瀏覽器裡照你的主題顏色畫好送過來的；這裡建立選單、上傳圖、設成每個人看到的選單。
+// 六格按下去會送出的字（今天行程、記帳……）寫在程式碼最後面的 PlannerBot.MENU。
+function lineMenu_(req) {
+  var token = prop_('lineToken');
+  if (!token) return { ok: false, error: 'line-token' };
+  var m = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+\/=]+)$/.exec(String(req.image || ''));
+  if (!m) return { ok: false, error: 'bad-image' };
+  var bytes = Utilities.base64Decode(m[2]);
+  if (bytes.length > 1000000) return { ok: false, error: 'bad-image', message: 'too-big' };
+  var W = 2500;
+  var H = 1686;
+  var areas = PlannerBot.MENU.map(function (item, i) {
+    var col = i % 3;
+    var row = Math.floor(i / 3);
+    var x = Math.round((col * W) / 3);
+    var x2 = Math.round(((col + 1) * W) / 3);
+    return { bounds: { x: x, y: row * (H / 2), width: x2 - x, height: H / 2 }, action: { type: 'message', label: item.label.slice(0, 20), text: item.text } };
+  });
+  var made = lineApi_('post', '/richmenu', { size: { width: W, height: H }, selected: true, name: '外接大腦', chatBarText: '選單', areas: areas });
+  if (!made.ok || !made.body.richMenuId) return { ok: false, error: 'line-menu', message: made.message };
+  var id = made.body.richMenuId;
+  var up = UrlFetchApp.fetch(LINE_DATA_API + '/richmenu/' + id + '/content', {
+    method: 'post',
+    contentType: m[1],
+    payload: Utilities.newBlob(bytes, m[1], 'menu'),
+    muteHttpExceptions: true,
+    headers: { Authorization: 'Bearer ' + token },
+  });
+  if (up.getResponseCode() >= 300) {
+    lineApi_('delete', '/richmenu/' + id);
+    return { ok: false, error: 'line-menu', message: 'HTTP ' + up.getResponseCode() + ' ' + up.getContentText().slice(0, 200) };
+  }
+  var def = lineApi_('post', '/user/all/richmenu/' + id);
+  if (!def.ok) {
+    lineApi_('delete', '/richmenu/' + id);
+    return { ok: false, error: 'line-menu', message: def.message };
+  }
+  var old = prop_('lineMenu');
+  if (old && old !== id) lineApi_('delete', '/richmenu/' + old);
+  props_().setProperties({ lineMenu: id, lineMenuAt: String(Date.now()) });
+  return lineStatus_();
+}
+
+function lineMenuOff_() {
+  var id = prop_('lineMenu');
+  if (prop_('lineToken')) {
+    lineApi_('delete', '/user/all/richmenu');
+    if (id) lineApi_('delete', '/richmenu/' + id);
+  }
+  props_().deleteProperty('lineMenu');
+  props_().deleteProperty('lineMenuAt');
+  return lineStatus_();
 }
 
 function linePair_() {
@@ -518,7 +588,14 @@ function linePair_() {
 
 function lineReset_() {
   var p = props_();
-  ['lineToken', 'lineBot', 'lineKey', 'lineUser', 'lineUserName', 'linePair', 'lineState', 'lineError', 'lineLastAt', 'fbProject', 'fbApiKey', 'fbUid', 'fbRefresh'].forEach(function (k) {
+  if (prop_('lineMenu') && prop_('lineToken')) {
+    try {
+      lineMenuOff_();
+    } catch (err) {
+      // 選單拿不掉也沒關係，通行證刪掉之後機器人就不會回了
+    }
+  }
+  ['lineToken', 'lineBot', 'lineKey', 'lineUser', 'lineUserName', 'linePair', 'lineState', 'lineError', 'lineLastAt', 'lineMenu', 'lineMenuAt', 'fbProject', 'fbApiKey', 'fbUid', 'fbRefresh'].forEach(function (k) {
     p.deleteProperty(k);
   });
   CacheService.getScriptCache().remove('fbIdToken');
@@ -554,20 +631,22 @@ function lineEvent_(ev) {
     lineReply_(ev.replyToken, owner === user ? '歡迎回來！傳「說明」看看我會做什麼。' : '嗨！我是你的外接大腦小幫手 🗓️\n要先配對：到計劃版的「設定 → LINE 機器人」，把 6 位數的配對碼傳給我。');
     return;
   }
-  if (ev.type !== 'message' || !ev.message) return;
-  var text = ev.message.type === 'text' ? String(ev.message.text || '') : '';
+  // 按了日期、時間選擇器：LINE 送來的是 postback（選好的日期在 params 裡）
+  var pick = ev.type === 'postback' && ev.postback ? (ev.postback.params || {}) : null;
+  if (!pick && (ev.type !== 'message' || !ev.message)) return;
+  var text = !pick && ev.message.type === 'text' ? String(ev.message.text || '') : '';
   if (owner !== user) {
-    linePairing_(ev, user, text);
+    if (!pick) linePairing_(ev, user, text);
     return;
   }
-  if (ev.message.type !== 'text') {
+  if (!pick && ev.message.type !== 'text') {
     lineReply_(ev.replyToken, '我現在只看得懂文字喔。傳「說明」看看可以做什麼。');
     return;
   }
   lineApi_('post', '/chat/loading/start', { chatId: user, loadingSeconds: 10 });
   var out;
   try {
-    out = botHandle_(text);
+    out = botHandle_(pick ? { pick: pick } : text);
     props_().deleteProperty('lineError');
   } catch (err) {
     var msg = message_(err);
@@ -606,7 +685,8 @@ function linePairing_(ev, user, text) {
 }
 
 // 看懂一句話（PlannerBot 在程式碼最後面），需要的資料從 Firebase 讀，要存的一次寫進去
-function botHandle_(text) {
+// input：一句話，或選擇器選好的 { pick: { date } }、{ pick: { time } }
+function botHandle_(input) {
   var settings = fsGet_('meta/settings') || {};
   var zone = String(settings.timeZone || '') || Session.getScriptTimeZone();
   try {
@@ -615,7 +695,7 @@ function botHandle_(text) {
     zone = Session.getScriptTimeZone();
   }
   var state = json_(prop_('lineState'));
-  var out = PlannerBot.handle(text, {
+  var out = PlannerBot.handle(input, {
     today: Utilities.formatDate(new Date(), zone, 'yyyy-MM-dd'),
     now: Date.now(),
     settings: settings,
@@ -626,7 +706,10 @@ function botHandle_(text) {
   });
   if (out.writes && out.writes.length) fsCommit_(out.writes);
   var saved = JSON.stringify(out.state || {});
-  if (saved.length > 8000) saved = JSON.stringify({ list: (out.state && out.state.list || []).slice(0, 30) });
+  if (saved.length > 8000) {
+    var st = out.state || {};
+    saved = JSON.stringify({ list: (st.list || []).slice(0, 30), listAt: st.listAt || 0, flow: st.flow || null });
+  }
   props_().setProperty('lineState', saved);
   return out;
 }

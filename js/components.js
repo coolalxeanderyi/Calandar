@@ -1,4 +1,4 @@
-// 各畫面共用的區塊：任務列、進度條、習慣打卡鈕、小月曆，以及新增／編輯的對話框
+// 各畫面共用的區塊：任務列、進度條、小月曆，以及新增／編輯的對話框
 import {
   esc, todayKey, relativeDay, diffDays, fmtMonthDay, fmtWeekday, fmtYearMonth, WEEKDAYS,
   orderedWeekdays, monthGrid, monthKey, uid, weekdayOf,
@@ -7,7 +7,7 @@ import { icon, openModal, confirmDialog, fieldError, toast } from './ui.js';
 import { store } from './store.js';
 import { mascot } from './mascot.js';
 import {
-  PRIORITY_LABEL, goalProgress, isDone, AREA_SUGGESTIONS, ALL_DAYS, isChecked, compareTasks,
+  PRIORITY_LABEL, goalProgress, isDone, AREA_SUGGESTIONS, compareTasks,
   REPEAT_LABEL, DURATIONS, repeatLabel, checklistProgress, isRepeating, REMIND_TIMED, REMIND_ALLDAY, MAX_TASK_TAGS,
 } from './model.js';
 import { allTags, tagMap, tagsOf, tagChip, tagVar, ensureTags } from './tags.js';
@@ -139,10 +139,6 @@ export function taskList(tasks, opts = {}) {
   return `<ul class="task-list">${tasks.map((t) => taskRow(t, opts)).join('')}</ul>`;
 }
 
-export function habitCheck(habit, key, extraClass = '') {
-  const on = isChecked(habit, key);
-  return `<button type="button" class="habit-check${on ? ' is-on' : ''} ${extraClass}" role="checkbox" aria-checked="${on}" data-action="toggle-habit" data-id="${esc(habit.id)}" data-date="${key}" aria-label="${esc(habit.name)}，${fmtMonthDay(key)}">${icon('check')}</button>`;
-}
 
 export function goalsMap() {
   return new Map(store.state.goals.map((g) => [g.id, g]));
@@ -172,7 +168,6 @@ export function miniCalendar(viewKey, { weekStart, today, counts }) {
 }
 
 const GOAL_EMOJIS = ['🎯', '📚', '💼', '💪', '💰', '🎬', '✈️', '🏠'];
-const HABIT_EMOJIS = ['💧', '📖', '🏃', '🧘', '😴', '🥗', '✍️', '🎸'];
 
 function emojiField(id, value, choices, label = '圖示') {
   return `<div class="field field-emoji">
@@ -707,100 +702,6 @@ async function deleteGoalFlow(goal, closeModal) {
     onAction: () => {
       store.restore('goals', removed);
       store.relinkTasks(taskIds, removed.id);
-    },
-  });
-}
-
-// ---------- 習慣 ----------
-export function openHabitModal(habit = null) {
-  const weekStart = store.state.settings.weekStart;
-  const h = habit || { name: '', emoji: '💧', days: [...ALL_DAYS], archived: false };
-  const body = `
-    <div class="field-row emoji-row">
-      ${emojiField('hm-emoji', h.emoji, HABIT_EMOJIS)}
-      <div class="field grow"><label for="hm-name">習慣</label>
-        <input id="hm-name" name="name" value="${esc(h.name)}" maxlength="120" autocomplete="off" autofocus placeholder="例如：喝 8 杯水"></div>
-    </div>
-    <fieldset class="field"><legend>哪幾天要做</legend>
-      <div class="day-picks">${orderedWeekdays(weekStart)
-        .map((d) => `<label class="day-pick"><input type="checkbox" name="days" value="${d}"${h.days.includes(d) ? ' checked' : ''}><span>${WEEKDAYS[d]}</span></label>`)
-        .join('')}</div>
-      <div class="day-presets">
-        <button type="button" class="link-btn" data-days="0,1,2,3,4,5,6">每天</button>
-        <button type="button" class="link-btn" data-days="1,2,3,4,5">平日</button>
-        <button type="button" class="link-btn" data-days="0,6">週末</button>
-      </div>
-    </fieldset>
-    ${habit?.archived ? '<p class="hint">這個習慣已封存，不會出現在每日打卡裡。</p>' : ''}`;
-
-  const extra = [];
-  if (habit) {
-    extra.push({
-      label: habit.archived ? '恢復' : '封存',
-      className: 'ghost',
-      onClick: () => {
-        store.updateHabit(habit.id, { archived: !habit.archived });
-        toast(habit.archived ? '已恢復習慣' : '已封存習慣');
-      },
-    });
-    extra.push({
-      label: '刪除',
-      icon: 'trash',
-      className: 'ghost danger-text',
-      closes: false,
-      onClick: (form, close) => {
-        confirmDialog('打卡紀錄也會一起刪除。不想再看到它的話，可以改用「封存」。', {
-          title: `刪除習慣「${habit.name}」？`,
-          confirmLabel: '刪除習慣',
-          danger: true,
-        }).then((ok) => {
-          if (!ok) return;
-          close();
-          const doc = store.removeHabit(habit.id);
-          toast('已刪除習慣', { actionLabel: '復原', onAction: () => store.restore('habits', doc) });
-        });
-        return false;
-      },
-    });
-  }
-
-  openModal({
-    title: habit ? '編輯習慣' : '新增習慣',
-    body,
-    submitLabel: habit ? '儲存' : '新增習慣',
-    extra,
-    onOpen(form) {
-      bindEmojiPicks(form);
-      form.addEventListener('click', (e) => {
-        const b = e.target.closest('[data-days]');
-        if (!b) return;
-        e.preventDefault();
-        const set = b.dataset.days.split(',').map(Number);
-        for (const box of form.querySelectorAll('input[name="days"]')) box.checked = set.includes(Number(box.value));
-      });
-    },
-    onSubmit(form) {
-      const name = form.elements.name.value.trim();
-      const days = [...form.querySelectorAll('input[name="days"]:checked')].map((b) => Number(b.value));
-      if (!name) {
-        fieldError(form, 'name', '請輸入習慣名稱');
-        return false;
-      }
-      if (!days.length) {
-        const fs = form.querySelector('.day-picks').closest('fieldset');
-        fs.querySelector('.field-error')?.remove();
-        fs.insertAdjacentHTML('beforeend', '<p class="field-error" role="alert">至少選一天</p>');
-        return false;
-      }
-      const data = { name, days, emoji: form.elements.emoji.value.trim() || '✅' };
-      if (habit) {
-        store.updateHabit(habit.id, data);
-        toast('已儲存');
-      } else {
-        store.addHabit(data);
-        toast('已新增習慣');
-      }
-      return true;
     },
   });
 }

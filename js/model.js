@@ -1,4 +1,4 @@
-// 資料規則：欄位預設值、排序、目標進度、習慣統計
+// 資料規則：欄位預設值、排序、目標進度、課表
 import { todayKey, addDays, weekdayOf, toKey, diffDays, isDateKey, clamp } from './utils.js';
 import { COVER_STYLES } from './covers.js';
 import { THEME_IDS } from './themes.js';
@@ -123,6 +123,7 @@ const DEFAULTS = {
   reviews: () => ({ week: '', wins: '', improve: '', focus: ['', '', ''], createdAt: 0, updatedAt: 0 }),
   goals: () => ({ title: '', why: '', area: '', emoji: '🎯', deadline: '', status: 'active', progressMode: 'tasks', progress: 0, doneAt: null, createdAt: 0, updatedAt: 0 }),
   habits: () => ({ name: '', emoji: '✅', days: [...ALL_DAYS], log: {}, archived: false, order: 0, createdAt: 0, updatedAt: 0 }),
+  classes: () => ({ name: '', days: [], start: '', end: '', room: '', teacher: '', note: '', color: 'blue', from: '', until: '', createdAt: 0, updatedAt: 0 }),
 };
 
 const ENUMS = {
@@ -315,6 +316,25 @@ export function normalize(col, raw = {}) {
       log,
       archived: !!d.archived,
       order: num(d.order),
+      createdAt: num(d.createdAt),
+      updatedAt: num(d.updatedAt),
+    };
+  }
+  if (col === 'classes') {
+    const start = time(d.start);
+    const end = time(d.end);
+    return {
+      id: raw.id,
+      name: str(d.name, 60).trim(),
+      days: dayList(d.days),
+      start,
+      end: start && end > start ? end : '',
+      room: str(d.room, 40).trim(),
+      teacher: str(d.teacher, 40).trim(),
+      note: str(d.note, 500),
+      color: oneOf(d.color, TAG_COLOR_IDS, 'blue'),
+      from: date(d.from),
+      until: date(d.until),
       createdAt: num(d.createdAt),
       updatedAt: num(d.updatedAt),
     };
@@ -561,57 +581,7 @@ export function deadlineInfo(deadline, today = todayKey()) {
   return { text: `還有 ${n} 天`, tone: 'muted' };
 }
 
-// ---- 習慣 ----
-export function isScheduled(habit, key) {
-  return habit.days.includes(weekdayOf(key));
-}
-
-export function isChecked(habit, key) {
-  return !!habit.log[key];
-}
-
-export function habitStart(habit, today = todayKey()) {
-  const created = habit.createdAt ? toKey(new Date(habit.createdAt)) : today;
-  const first = Object.keys(habit.log).sort()[0];
-  return first && first < created ? first : created;
-}
-
-export function habitStats(habit, today = todayKey()) {
-  const start = habitStart(habit, today);
-
-  // 目前連續：今天還沒打卡不算中斷，從昨天開始往回算
-  let streak = 0;
-  let key = today;
-  if (isScheduled(habit, key) && !isChecked(habit, key)) key = addDays(key, -1);
-  for (let i = 0; i < 3660 && key >= start; i++, key = addDays(key, -1)) {
-    if (!isScheduled(habit, key)) continue;
-    if (isChecked(habit, key)) streak++;
-    else break;
-  }
-
-  let best = 0;
-  let run = 0;
-  for (let k = start, i = 0; k <= today && i < 3660; k = addDays(k, 1), i++) {
-    if (!isScheduled(habit, k)) continue;
-    if (isChecked(habit, k)) {
-      run++;
-      best = Math.max(best, run);
-    } else if (k !== today) run = 0;
-  }
-
-  const monthStart = `${today.slice(0, 8)}01`;
-  let scheduled = 0;
-  let done = 0;
-  for (let k = monthStart > start ? monthStart : start, i = 0; k <= today && i < 40; k = addDays(k, 1), i++) {
-    if (!isScheduled(habit, k)) continue;
-    const c = isChecked(habit, k);
-    if (k === today && !c) continue;
-    scheduled++;
-    if (c) done++;
-  }
-  return { streak, best: Math.max(best, streak), monthRate: scheduled ? Math.round((done / scheduled) * 100) : null };
-}
-
+// 星期幾的說明：每天、平日、週末、每週一、三
 export function daysLabel(days) {
   const set = [...days].sort().join('');
   if (set === '0123456') return '每天';
@@ -622,6 +592,25 @@ export function daysLabel(days) {
   return `每週${order.map((d) => names[d]).join('、')}`;
 }
 
-export function activeHabits(habits) {
-  return habits.filter((h) => !h.archived).sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
+// ---- 課表 ----
+// 學期還沒開始、已經結束、上課中
+export function classStatus(c, today = todayKey()) {
+  if (c.until && today > c.until) return 'ended';
+  if (c.from && today < c.from) return 'upcoming';
+  return 'active';
 }
+
+// 這堂課在某一天有沒有上（那天是上課日，而且在學期期間內）
+export function classOn(c, key) {
+  return c.days.includes(weekdayOf(key)) && (!c.from || key >= c.from) && (!c.until || key <= c.until);
+}
+
+export function compareClasses(a, b) {
+  return (a.start || '99:99').localeCompare(b.start || '99:99') || a.name.localeCompare(b.name, 'zh-Hant');
+}
+
+export function classesOn(classes, key) {
+  return (classes || []).filter((c) => classOn(c, key)).sort(compareClasses);
+}
+
+export const classTime = (c) => (c.start ? (c.end ? `${c.start}–${c.end}` : c.start) : '');

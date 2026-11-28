@@ -6,8 +6,10 @@ import { icon, toast, confirmDialog } from './ui.js';
 import { store } from './store.js';
 import { bridgeOn, bridgeCall, externalState } from './gsync.js';
 import { HELP } from './linebot.js';
+import { menuImage, makePreview, previewFresh, previewUrl } from './linemenu.js';
 
 export const LINE_VERSION = 4;
+export const MENU_VERSION = 5; // 六格選單、一題一題問
 const POLL = 4000; // 等配對的時候，多久問一次 Apps Script
 
 const ui = { status: null, loading: false, error: '', busy: false, msg: '', msgTone: '', token: '' };
@@ -18,8 +20,14 @@ const MESSAGES = {
   'line-token': 'LINE 的通行證不對：請到 LINE Developers 重新複製「Channel access token」。',
   'line-firebase': '連不上計劃版的資料。請重新整理網頁、重新登入之後再試一次。',
   'bad-action': 'Apps Script 還是舊版的：請照「Google 日曆」裡「更新 Apps Script」的步驟換成新的程式碼。',
+  'bad-image': '選單的圖做不出來，請重新整理網頁再試一次。',
+  'line-menu': 'LINE 沒有接受這個選單，請再試一次。',
 };
 const errText = (err) => MESSAGES[err?.code] || err?.message || String(err);
+const oldForMenu = () => {
+  const v = externalState().version;
+  return !!v && v < MENU_VERSION;
+};
 
 // 有 LINE 機器人的話，換新版 Apps Script 時要多允許「連接外部服務」
 export const needsLineUpdate = () => {
@@ -102,13 +110,43 @@ function connected(st) {
   return `<p class="settings-text gs-on">${icon('check')}已連接：${st.userName ? `${esc(st.userName)} 的 LINE` : '你的 LINE'} ⇄ ${esc(bot.name || '機器人')}${bot.basicId ? `（${esc(bot.basicId)}）` : ''}</p>
     <p class="hint">${st.lastAt ? `上次使用：${esc(when(st.lastAt))}` : '還沒傳過訊息，傳「說明」給它試試看。'}</p>
     ${st.lastError ? `<p class="gs-warn" role="status">最近一次出了問題：${esc(st.lastError)}。按「重新連接」通常就好了。</p>` : ''}
-    <details class="line-help"><summary>可以傳什麼給它？</summary><pre class="line-help-text">${esc(HELP)}</pre></details>
+    ${menuBlock(st)}
     ${msgLine()}
+    <details class="line-help"><summary>可以傳什麼給它？</summary><pre class="line-help-text">${esc(HELP)}</pre></details>
     <div class="btn-row">
       ${addFriendUrl(bot) ? `<a class="btn small ghost" href="${esc(addFriendUrl(bot))}" target="_blank" rel="noopener">${icon('external')}在 LINE 打開</a>` : ''}
       <button type="button" class="btn small" data-line-setup>${icon('repeat')}重新連接</button>
       <button type="button" class="btn small ghost danger-text" data-line-off>中斷 LINE 機器人</button>
     </div>`;
+}
+
+// 聊天室下面的六格選單：照現在的主題顏色畫好，按一下就裝上
+function menuBlock(st) {
+  if (oldForMenu()) {
+    return `<div class="line-menu"><h4 class="line-menu-title">LINE 選單</h4>
+      <p class="gs-warn" role="status">要裝六格選單，先把 Apps Script 換成第 ${MENU_VERSION} 版：照上面「Google 日曆」裡「更新 Apps Script」的步驟換成新的程式碼。</p></div>`;
+  }
+  const img = previewFresh() ? previewUrl() : '';
+  return `<div class="line-menu">
+    <h4 class="line-menu-title">LINE 選單</h4>
+    <p class="hint">聊天室下面的六格按鈕：今天行程、明天行程、記帳、新增行程、新增／完成任務、購物清單。顏色跟你現在的主題一樣，換了主題再按一次「更新」就會跟著換。</p>
+    <div class="line-menu-frame">${img ? `<img class="line-menu-preview" src="${img}" alt="LINE 選單的樣子">` : '<p class="hint">正在畫選單…</p>'}</div>
+    <div class="btn-row">
+      <button type="button" class="btn small primary" data-line-menu${ui.busy ? ' disabled' : ''}>${icon('upload')}${st.menu ? '更新 LINE 選單' : '裝上 LINE 選單'}</button>
+      ${st.menu ? `<button type="button" class="btn small ghost" data-line-menu-off${ui.busy ? ' disabled' : ''}>拿掉選單</button>` : ''}
+    </div>
+    ${st.menu && st.menuAt ? `<p class="hint">已經裝上了（${esc(when(st.menuAt))}）。</p>` : ''}
+  </div>`;
+}
+
+let drawing = false;
+function ensurePreview() {
+  if (drawing || previewFresh()) return;
+  drawing = true;
+  makePreview().catch(() => {}).finally(() => {
+    drawing = false;
+    paintNow();
+  });
 }
 
 // Apps Script 的狀態變了（例如剛換成新版）：重畫，需要的話重新問一次
@@ -169,8 +207,9 @@ export function bindLine(form, env) {
     box.innerHTML = html;
     box.dataset.html = html;
     if (focused) box.querySelector('[data-line-token]')?.focus({ preventScroll: true });
+    if (box.querySelector('.line-menu-frame') && !previewFresh()) ensurePreview();
     const paired = !!ui.status?.paired;
-    if (wasPaired === false && paired) toast('LINE 配對好了！傳「說明」給機器人試試看');
+    if (wasPaired === false && paired) toast('LINE 配對好了！可以在下面裝上六格選單');
     wasPaired = ui.status ? paired : wasPaired;
   };
   sec.addEventListener('input', (e) => {
@@ -209,6 +248,21 @@ export function bindLine(form, env) {
       await run(t, async () => {
         const r = await bridgeCall('linePair', {}, { timeout: 30_000 });
         ui.status = { ...ui.status, pair: r.pair };
+      });
+    } else if (t.matches('[data-line-menu]')) {
+      e.preventDefault();
+      await run(t, async () => {
+        const image = await menuImage();
+        ui.status = await bridgeCall('lineMenu', { image }, { timeout: 90_000 });
+        ui.msg = '選單裝好了！打開 LINE 的聊天室，下面就看得到（沒看到的話，關掉聊天室再打開一次）。';
+        ui.msgTone = '';
+      });
+    } else if (t.matches('[data-line-menu-off]')) {
+      e.preventDefault();
+      await run(t, async () => {
+        ui.status = await bridgeCall('lineMenuOff', {}, { timeout: 30_000 });
+        ui.msg = '已經拿掉選單了。';
+        ui.msgTone = '';
       });
     } else if (t.matches('[data-line-off]')) {
       e.preventDefault();

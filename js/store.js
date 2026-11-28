@@ -3,7 +3,8 @@
 import { uid, DELETE } from './utils.js';
 import { normalize, normalizeSettings, newDoc, toStored, isDone, DEFAULT_SETTINGS } from './model.js';
 
-export const COLLECTIONS = ['tasks', 'goals', 'habits', 'reviews', 'journal', 'shopping', 'ledger', 'dates', 'friends'];
+// habits、reviews 是舊功能（習慣、回顧）留下的資料：畫面拿掉了，但資料不刪，備份也照樣帶著
+export const COLLECTIONS = ['tasks', 'goals', 'habits', 'reviews', 'journal', 'shopping', 'ledger', 'dates', 'friends', 'classes'];
 
 const state = {
   status: 'idle', // idle | loading | ready
@@ -14,11 +15,12 @@ const state = {
   goals: [],
   habits: [],
   reviews: [],
-  journal: [], // 每天的心情和一句話（文件 ID 是日期）
+  journal: [], // 每天的心情（文件 ID 是日期；以前的一句話日記也留在 text 裡，不再顯示）
   shopping: [], // 購物清單
   ledger: [], // 記帳簿
   dates: [], // 重要日子（倒數日、生日、紀念日）
   friends: [], // 朋友（生日、喜歡的東西）
+  classes: [], // 課表（每週固定的課）
   settings: { ...DEFAULT_SETTINGS },
 };
 
@@ -86,6 +88,7 @@ export const store = {
       ledger: [],
       dates: [],
       friends: [],
+      classes: [],
       settings: { ...DEFAULT_SETTINGS },
     });
     const seen = new Set();
@@ -196,31 +199,6 @@ export const store = {
     for (const tid of taskIds) if (find('tasks', tid)) this.updateTask(tid, { goalId });
   },
 
-  // ---- 習慣 ----
-  addHabit(data) {
-    const id = uid();
-    const order = state.habits.reduce((max, h) => Math.max(max, h.order), 0) + 1;
-    run(() => backend.set('habits', id, newDoc('habits', { order, ...data })));
-    return id;
-  },
-
-  updateHabit(id, patch) {
-    run(() => backend.patch('habits', id, { ...patch, updatedAt: Date.now() }));
-  },
-
-  toggleHabit(id, key) {
-    const habit = find('habits', id);
-    if (!habit) return;
-    const checked = !!habit.log[key];
-    run(() => backend.patch('habits', id, { log: { [key]: checked ? DELETE : true }, updatedAt: Date.now() }));
-  },
-
-  removeHabit(id) {
-    const habit = find('habits', id);
-    run(() => backend.remove('habits', id));
-    return habit;
-  },
-
   // ---- 購物清單、記帳簿（以及其他簡單的資料） ----
   addDoc(col, data) {
     const id = uid();
@@ -244,14 +222,7 @@ export const store = {
     run(() => backend.set(col, doc.id, toStored(col, doc)));
   },
 
-  // ---- 每週回顧（文件 ID 是那週第一天，例如 2026-11-16） ----
-  saveReview(week, data) {
-    const exists = state.reviews.some((r) => r.id === week);
-    if (exists) run(() => backend.patch('reviews', week, { ...data, updatedAt: Date.now() }));
-    else run(() => backend.set('reviews', week, newDoc('reviews', { week, ...data })));
-  },
-
-  // ---- 每天的心情和一句話（文件 ID 是日期，例如 2026-11-17） ----
+  // ---- 每天的心情（文件 ID 是日期，例如 2026-11-17） ----
   saveJournal(day, data) {
     const exists = state.journal.some((j) => j.id === day);
     if (exists) run(() => backend.patch('journal', day, { ...data, updatedAt: Date.now() }));
@@ -293,6 +264,7 @@ export const store = {
       ledger: state.ledger,
       dates: state.dates,
       friends: state.friends,
+      classes: state.classes,
     };
   },
 

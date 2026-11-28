@@ -2,40 +2,57 @@
 // 這個檔案會被打包進 Apps Script（npm run 在 tools/build-linebot.mjs），在你的 Google 帳號裡執行，
 // 所以不能用到瀏覽器才有的東西（畫面、localStorage、亂數），日期一律用傳進來的「今天」。
 // 跟網站用同一套解析：在 LINE 打「明天下午3點 家教課」跟在網站上打是一樣的結果。
+// 按 LINE 選單的「新增行程」「記帳」等等，會一題一題問（狀態存在 state.flow）。
 import { parseQuick, quickLabels } from './quickadd.js';
-import { parseMoney, catsOf, catOf, fmtMoney, summarize, roundMoney, LEDGER_CURRENCY } from './money.js';
+import { parseMoney, catsOf, catOf, fmtMoney, summarize, roundMoney, fallbackCat, LEDGER_CURRENCY } from './money.js';
 import { parseShop, shopCatsOf, shopCatOf, guessShopCat } from './shoplist.js';
-import { normalize, normalizeSettings, newDoc, expandTasks, isDone, isRepeating, compareTasks, endTime, MAX_TAGS, TAG_COLORS, MOODS, MONEY_MAX } from './model.js';
+import {
+  normalize, normalizeSettings, newDoc, expandTasks, isDone, isRepeating, compareTasks, endTime, MAX_TAGS, TAG_COLORS, MONEY_MAX,
+  classesOn, classStatus, compareClasses, classTime,
+} from './model.js';
 import { parseFriend, birthdayInfo } from './friends.js';
 import { dateInfo, emojiOf } from './dates.js';
-import { addDays, diffDays, fmtShort, weekdayOf, weekStartKey, WEEKDAYS } from './utils.js';
+import { addDays, diffDays, fmtShort, weekdayOf, weekStartKey, orderedWeekdays, WEEKDAYS } from './utils.js';
 import { friendFor, mergeResponse } from './forms.js';
 
 const LIST_MAX = 30; // 「完成 3」最多記得幾項
 const UNDO_FOR = 60 * 60_000; // 一小時內可以「復原」
-const QUICK = ['今天', '明天', '這週', '待辦', '購物清單', '這個月花多少'];
+const FLOW_FOR = 15 * 60_000; // 問到一半，15 分鐘沒回就當作不記了
+const LIST_FOR = 30 * 60_000; // 剛看過清單 30 分鐘內，直接打數字就是「完成」
+
+// LINE 選單的六格送出來的字（tools 和 Apps Script 的選單設定也用這些）
+export const MENU = [
+  { key: 'today', label: '今天行程', text: '今天行程', emoji: '☀️' },
+  { key: 'tomorrow', label: '明天行程', text: '明天行程', emoji: '🌙' },
+  { key: 'money', label: '記帳', text: '記帳', emoji: '💰' },
+  { key: 'event', label: '新增行程', text: '新增行程', emoji: '📅' },
+  { key: 'task', label: '新增／完成任務', text: '新增或完成任務', emoji: '✅' },
+  { key: 'shop', label: '購物清單', text: '購物清單', emoji: '🛒' },
+];
+const MENU_TEXTS = new Set(MENU.map((m) => m.text));
+const CANCEL = { label: '取消', text: '不記了' };
 
 export const HELP = [
   '我是你的外接大腦小幫手 🗓️',
-  '傳給我的東西會直接存進計劃版，也可以問我裡面的紀錄。',
+  '按下面的選單，我會一題一題問你；也可以直接打一句話：',
   '',
-  '✏️ 直接打字就是任務',
+  '✏️ 一句話就是任務',
   '　明天下午3點 家教課',
   '　週五 交報告 !高 #學校',
-  '💰 記帳：記帳 午餐 120、收入 家教 2000',
-  '🛒 購物：買 牛奶、蛋 x2',
-  '📝 日記：日記 今天好累但很充實',
-  '🎂 朋友：朋友 小美 3/14 喜歡貓',
-  '⏳ 重要日子：倒數 12/20 回台灣',
+  '💰 記帳 午餐 120、收入 家教 2000',
+  '🛒 買 牛奶、蛋 x2',
+  '🎂 朋友 小美 3/14 喜歡貓',
+  '⏳ 倒數 12/20 回台灣',
   '',
   '🔍 問我',
-  '　今天、明天、這週、待辦',
+  '　今天、明天、這週、待辦、課表',
   '　購物清單、這個月花多少、今天花多少',
-  '　生日、重要日子、日記',
+  '　生日、重要日子',
   '　查 牙醫（找全部的紀錄）',
   '',
   '✅ 完成 1：清單上的第 1 項打勾',
   '↩️ 復原：取消剛剛那一筆',
+  '✋ 問到一半想停：打「取消」',
 ].join('\n');
 
 // ---------- 小工具 ----------
@@ -43,6 +60,14 @@ const S = '[\\s:：]';
 const END = '(?:[呢嗎啊呀]|是什麼|有哪些)?[?？!！。.~～\\s]*';
 const SUFFIX = '(?:的)?(?:要做什麼|要做啥|要幹嘛|要忙什麼|做什麼|有什麼事|有什麼|有啥|的事|行程|待辦|任務|安排|計畫|計劃|清單)?';
 const full = (words, tail = SUFFIX) => new RegExp(`^(?:${words})${tail}${END}$`, 'i');
+const NUMS = /^\d+(?:[\s,，、和跟]+\d+)*$/;
+const nums = (s) => [...String(s).matchAll(/\d+/g)].map((x) => Number(x[0])).filter((n) => n > 0);
+const pad2 = (n) => String(n).padStart(2, '0');
+const toMin = (hhmm) => {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+};
+const fromMin = (m) => `${pad2(Math.floor(m / 60) % 24)}:${pad2(m % 60)}`;
 
 const dayLabel = (key, today) => {
   const n = diffDays(today, key);
@@ -59,14 +84,35 @@ const clip = (s, n = 40) => {
   return chars.length > n ? `${chars.slice(0, n).join('')}…` : chars.join('');
 };
 
+// 「3點到5點」「15:00-17:00」「下午3點 2小時」
+function parseTimeRange(text, opts) {
+  const t = String(text || '').replace(/\s+/g, '');
+  const m = /^(.+?)(?:到|至|~|～|－|—|–|-)(.+)$/.exec(t);
+  if (m) {
+    const a = parseQuick(m[1], opts).time;
+    let b = parseQuick(m[2], opts).time;
+    if (a && b) {
+      let dur = toMin(b) - toMin(a);
+      if (dur <= 0 && toMin(b) < 12 * 60) dur += 12 * 60; // 「10點到1點」
+      if (dur > 0 && dur < 24 * 60) return { time: a, duration: dur };
+    }
+  }
+  const p = parseQuick(text, opts);
+  return p.time ? { time: p.time, duration: p.duration || 0 } : null;
+}
+
 // ---------- 主程式 ----------
+// input：一句話（字串），或按了日期、時間選擇器：{ pick: { date } }、{ pick: { time } }
 // ctx：{ today, now, settings, load(col), events?(from, to), state, newId() }
 // 回傳：{ reply, quick, writes, state }
+// quick 的每一項：字串（按了就送出這句話）、{ label, text }、{ label, pick: 'date'|'time', data, initial }
 export function handle(input, ctx) {
   const bot = makeBot(ctx);
-  const text = String(input || '').replace(/　/g, ' ').replace(/\r/g, '').trim();
+  const pick = input && typeof input === 'object' ? input.pick || null : null;
+  const raw = input && typeof input === 'object' ? input.text : input;
+  const text = String(raw || '').replace(/　/g, ' ').replace(/\r/g, '').trim();
   try {
-    bot.route(text);
+    bot.route(text, pick);
   } catch (err) {
     bot.say(`我卡住了：${err && err.message ? err.message : err}`);
   }
@@ -76,6 +122,7 @@ export function handle(input, ctx) {
 function makeBot(ctx) {
   const today = ctx.today;
   const settings = normalizeSettings(ctx.settings || {});
+  const W = settings.weekStart;
   const cache = new Map();
   const load = (col) => {
     if (!cache.has(col)) cache.set(col, (ctx.load(col) || []).map((d) => normalize(col, d)));
@@ -83,9 +130,10 @@ function makeBot(ctx) {
   };
   const lines = [];
   const writes = [];
-  let quick = QUICK;
+  let quick = [];
   const state = { ...(ctx.state || {}) };
   const now = ctx.now || Date.now();
+  const qopts = { today, weekStart: W };
 
   const say = (...xs) => lines.push(...xs);
 
@@ -109,6 +157,18 @@ function makeBot(ctx) {
   }
   function setList(items) {
     state.list = items.slice(0, LIST_MAX);
+    state.listAt = now;
+  }
+  const doneButtons = (n, max = 3) => Array.from({ length: Math.min(n, max) }, (_, i) => `完成 ${i + 1}`);
+
+  // 一題一題問：flow = { kind, step, data, at }
+  function ask(kind, step, data, question, options = []) {
+    state.flow = { kind, step, data, at: now };
+    say(...[].concat(question));
+    quick = [...options, CANCEL];
+  }
+  function endFlow() {
+    state.flow = null;
   }
 
   // #標籤：沒有的就建立（跟網站一樣依序拿下一個顏色）
@@ -138,27 +198,31 @@ function makeBot(ctx) {
   }
 
   // ---------- 任務 ----------
+  function saveTask(p, { kind = '任務' } = {}) {
+    const { ids, created } = tagIds(p.tags || []);
+    const data = { title: p.title.slice(0, 300), date: p.date || '', time: p.time || '', priority: p.priority || 'none', tags: ids };
+    if (p.duration) data.duration = Math.min(Math.max(p.duration, 5), 24 * 60);
+    create('tasks', data);
+    const parts = [];
+    if (data.date) parts.push(dayLabel(data.date, today));
+    if (data.time) parts.push(p.duration ? `${data.time}–${endTime({ time: data.time, duration: data.duration })}` : data.time);
+    parts.push(...quickLabels({ ...p, date: '', time: '', duration: data.time ? 0 : p.duration || 0 }, today));
+    say(`✅ ${kind}：${p.title}`);
+    if (parts.length) say(`　${parts.join('，')}`);
+    else say('　沒有日期，放在「待辦」');
+    if (created.length) say(`　新標籤 ${created.map((t) => `#${t.name}`).join(' ')}`);
+    remember(`${kind}「${p.title}」`);
+    quick = ['復原'];
+    if (data.date) quick.push({ label: `看 ${fmtShort(data.date)}`, text: `${fmtShort(data.date)} 行程` });
+  }
+
   function addTask(raw) {
-    const p = parseQuick(raw, { today, weekStart: settings.weekStart });
+    const p = parseQuick(raw, qopts);
     if (!p.title) {
       say('要記什麼呢？例如「明天下午3點 家教課」');
       return;
     }
-    const { ids, created } = tagIds(p.tags);
-    const data = { title: p.title.slice(0, 300), date: p.date, time: p.time, priority: p.priority || 'none', tags: ids };
-    if (p.duration) data.duration = Math.min(Math.max(p.duration, 5), 24 * 60);
-    create('tasks', data);
-    const parts = [];
-    if (p.date) parts.push(dayLabel(p.date, today));
-    if (p.time) parts.push(p.duration ? `${p.time}–${endTime({ time: p.time, duration: data.duration })}` : p.time);
-    const labels = quickLabels({ ...p, date: '', time: '' }, today);
-    parts.push(...labels);
-    say(`✅ 任務：${p.title}`);
-    if (parts.length) say(`　${parts.join('，')}`);
-    else say('　沒有日期，放在「待辦」');
-    if (created.length) say(`　新標籤 ${created.map((t) => `#${t.name}`).join(' ')}`);
-    remember(`任務「${p.title}」`);
-    quick = ['復原', '今天', '明天', '待辦'];
+    saveTask(p);
   }
 
   function taskLine(t, n) {
@@ -179,12 +243,20 @@ function makeBot(ctx) {
     return list;
   }
 
-  // 某一天：任務（重複的也展開）＋ Google 日曆
+  const classLine = (c) => `・${classTime(c)} ${clip(c.name, 30)}${c.room ? `（${clip(c.room, 20)}）` : ''}`;
+
+  // 某一天：課表的課、任務（重複的也展開）、Google 日曆
   function showDay(key) {
     const tasks = load('tasks');
     const list = expandTasks(tasks, key, key).sort(compareTasks);
+    const classes = classesOn(load('classes'), key);
     const items = [];
     say(`📅 ${dayLabel(key, today)}`);
+    if (classes.length) {
+      say('', `📚 ${key === today ? '今天' : '這天'}的課`);
+      for (const c of classes) say(classLine(c));
+      say('', '✅ 任務');
+    }
     if (!list.length) say('　沒有排任務');
     for (const t of list) {
       items.push({ col: 'tasks', id: t.id, occ: t.occ || '' });
@@ -206,13 +278,19 @@ function makeBot(ctx) {
       for (const e of events) say(typeof e === 'string' ? e : `・${e.allDay ? '整天' : e.end ? `${e.time}–${e.end}` : e.time} ${clip(e.title, 50)}`);
     }
     setList(items);
-    if (items.some((i) => i)) quick = ['完成 1', '今天', '明天', '這週'];
+    const open = items.filter((i) => {
+      const t = tasks.find((x) => x.id === i.id);
+      return t && !(i.occ ? t.doneOn[i.occ] : isDone(t));
+    }).length;
+    if (open) say('', '做完了直接打號碼，例如「1」');
+    quick = open ? doneButtons(items.length) : [];
   }
 
   function showRange(from, to, title) {
     const tasks = load('tasks');
     const list = expandTasks(tasks, from, to).sort(compareTasks);
     const events = eventLines(from, to);
+    const allClasses = load('classes');
     const evByDay = new Map();
     for (const e of events) {
       if (typeof e === 'string') continue;
@@ -225,9 +303,11 @@ function makeBot(ctx) {
     for (let k = from; k <= to; k = addDays(k, 1)) {
       const day = list.filter((t) => t.date === k);
       const evs = evByDay.get(k) || [];
-      if (!day.length && !evs.length) continue;
+      const classes = classesOn(allClasses, k);
+      if (!day.length && !evs.length && !classes.length) continue;
       any = true;
       say('', dayLabel(k, today));
+      for (const c of classes) say(`　📚 ${c.start} ${clip(c.name, 30)}`);
       for (const t of day) {
         items.push({ col: 'tasks', id: t.id, occ: t.occ || '' });
         say(taskLine(t, items.length));
@@ -236,10 +316,11 @@ function makeBot(ctx) {
     }
     if (!any) say('　這段時間沒有排任務 🎉');
     setList(items);
-    quick = ['完成 1', '今天', '明天', '待辦'];
+    quick = items.length ? doneButtons(items.length) : [];
   }
 
-  function showTodo() {
+  // 還沒做完的任務（回傳清單上有幾項）
+  function listOpenTasks(title = '📋 還沒做完的') {
     const tasks = load('tasks');
     const items = [];
     const open = tasks.filter((t) => !isRepeating(t) && !isDone(t));
@@ -257,22 +338,27 @@ function makeBot(ctx) {
       }
       if (list.length > 10) say(`　…還有 ${list.length - 10} 項，到網站上看`);
     };
-    say('📋 還沒做完的');
+    say(title);
     section('⚠️ 逾期', overdue, true);
     section('今天', todays, false);
     section('接下來 7 天', soon, true);
     section('沒有日期', someday, false);
-    if (!items.length) say('　全部做完了 🎉');
     setList(items);
-    quick = ['完成 1', '今天', '這週'];
+    return items.length;
   }
 
-  function completeItems(nums) {
-    const list = state.list || [];
+  function showTodo() {
+    const n = listOpenTasks();
+    if (!n) say('　全部做完了 🎉');
+    quick = n ? doneButtons(n) : [];
+  }
+
+  function completeItems(list) {
+    const items = state.list || [];
     const done = [];
     const missing = [];
-    for (const n of nums) {
-      const item = list[n - 1];
+    for (const n of list) {
+      const item = items[n - 1];
       if (!item) {
         missing.push(n);
         continue;
@@ -294,11 +380,11 @@ function makeBot(ctx) {
       done.push(`${n}. ${t.title}`);
     }
     if (done.length) {
-      say(`☑ 完成了！`, ...done.map((x) => `　${x}`));
+      say('☑ 完成了！', ...done.map((x) => `　${x}`));
       remember(`完成 ${done.length} 項`);
     }
-    if (missing.length) say(`找不到第 ${missing.join('、')} 項。先傳「今天」或「待辦」看清單，再傳「完成 1」。`);
-    quick = ['復原', '今天', '待辦'];
+    if (missing.length) say(`找不到第 ${missing.join('、')} 項。先看「今天行程」或「待辦」的清單，再打號碼。`);
+    quick = done.length ? ['復原'] : [];
   }
 
   function completeByName(word) {
@@ -324,27 +410,32 @@ function makeBot(ctx) {
       say(`${taskLine(t, items.length)}${t.date ? `（${dayLabel(t.date, today)}）` : ''}`);
     }
     setList(items);
-    say('傳「完成 1」就好');
-    quick = ['完成 1', '完成 2'];
+    say('打號碼就好，例如「1」');
+    quick = doneButtons(items.length);
   }
 
   // ---------- 記帳 ----------
+  function saveMoney({ type, amount, cat, title, date }) {
+    const cats = catsOf(settings);
+    const currency = LEDGER_CURRENCY;
+    const value = roundMoney(Math.min(amount, MONEY_MAX), currency);
+    const c = cats.find((x) => x.id === cat && x.type === type) || catOf({ cat, type }, cats);
+    create('ledger', { type, amount: value, currency, cat: c.id, title: String(title || '').slice(0, 200), date: date || today });
+    say(`💰 ${type === 'in' ? '收入' : '支出'} ${fmtMoney(value, currency)}：${title || c.name}`);
+    say(`　${c.emoji} ${c.name}${date && date !== today ? `，${dayLabel(date, today)}` : ''}`);
+    remember(`記帳 ${fmtMoney(value, currency)}`);
+    quick = ['復原', '今天花多少', '這個月花多少'];
+  }
+
   function addMoney(raw, { strict }) {
     const cats = catsOf(settings);
-    const p = parseMoney(raw, { today, weekStart: settings.weekStart, cats });
+    const p = parseMoney(raw, { ...qopts, cats });
     if (p.amount === null || p.amount <= 0) {
       if (!strict) return false;
       say('沒看到金額喔，例如「記帳 午餐 120」或「收入 家教 2000」');
       return true;
     }
-    const currency = LEDGER_CURRENCY;
-    const amount = roundMoney(Math.min(p.amount, MONEY_MAX), currency);
-    const cat = cats.find((c) => c.id === p.cat) || catOf({ cat: p.cat, type: p.type }, cats);
-    create('ledger', { type: p.type, amount, currency, cat: p.cat, title: p.title.slice(0, 200), date: p.date });
-    say(`💰 ${p.type === 'in' ? '收入' : '支出'} ${fmtMoney(amount, currency)}：${p.title || cat.name}`);
-    say(`　${cat.emoji} ${cat.name}${p.date !== today ? `，${dayLabel(p.date, today)}` : ''}`);
-    remember(`記帳 ${fmtMoney(amount, currency)}`);
-    quick = ['復原', '今天花多少', '這個月花多少'];
+    saveMoney(p);
     return true;
   }
 
@@ -356,7 +447,7 @@ function makeBot(ctx) {
     say(`💰 ${title}`);
     if (!entries.length) {
       say('　還沒有記帳');
-      quick = ['今天', '購物清單'];
+      quick = ['記帳'];
       return;
     }
     say(`支出 ${fmtMoney(sum.out, cur)}`, `收入 ${fmtMoney(sum.in, cur)}`, `結餘 ${fmtMoney(sum.net, cur, { sign: true })}`);
@@ -409,14 +500,11 @@ function makeBot(ctx) {
     quick = ['復原', '購物清單'];
   }
 
-  function showShopping() {
+  // 回傳清單上有幾項
+  function listShopping() {
     const cats = shopCatsOf(settings);
     const items = load('shopping').filter((i) => !i.done);
-    if (!items.length) {
-      say('🛒 購物清單是空的');
-      quick = ['今天', '待辦'];
-      return;
-    }
+    if (!items.length) return 0;
     say(`🛒 購物清單（${items.length}）`);
     const list = [];
     const order = [...cats.filter((c) => c.id !== 'other'), ...cats.filter((c) => c.id === 'other')];
@@ -431,41 +519,43 @@ function makeBot(ctx) {
       }
     }
     setList(list);
-    say('', '買好了傳「完成 1」');
-    quick = ['完成 1', '今天'];
+    return list.length;
   }
 
-  // ---------- 日記 ----------
-  function addJournal(raw) {
-    let text = raw.trim();
-    let mood = 0;
-    for (const [n, emoji, word] of MOODS) {
-      if (text.includes(emoji) || new RegExp(`^(?:心情)?${word}[\\s，,。!！]*`).test(text)) mood = n;
-    }
-    const day = today;
-    const old = load('journal').find((j) => j.id === day);
-    if (old) {
-      const merged = old.text ? `${old.text}\n${text}` : text;
-      const data = { text: merged.slice(0, 2000) };
-      if (mood) data.mood = mood;
-      update('journal', day, data, { text: old.text, mood: old.mood });
-    } else {
-      create('journal', { date: day, text: text.slice(0, 2000), mood }, day);
-    }
-    say(`📝 寫進${dayLabel(day, today)}的日記了${mood ? ` ${MOODS[mood - 1][1]}` : ''}`);
-    remember('日記');
-    quick = ['復原', '日記'];
-  }
-
-  function showJournal() {
-    const list = load('journal').filter((j) => j.text || j.mood).sort((a, b) => (a.id < b.id ? 1 : -1)).slice(0, 5);
-    if (!list.length) {
-      say('📝 還沒有日記。傳「日記 今天…」就能寫。');
+  function showShopping() {
+    const n = listShopping();
+    if (!n) {
+      ask('shop', 'items', {}, ['🛒 購物清單是空的', '要買什麼？可以一次打好幾樣，用頓號隔開，例如「牛奶、蛋 x2」']);
       return;
     }
-    say('📝 最近的日記');
-    for (const j of list) {
-      say('', `${dayLabel(j.id, today)}${j.mood ? ` ${MOODS[j.mood - 1][1]}` : ''}`, clip(j.text, 120) || '（只有心情）');
+    say('', '買好了直接打號碼，例如「1」；要加東西就直接打名字');
+    ask('shopmenu', 'pick', {}, [], [{ label: '＋新增', text: '新增購物' }, ...doneButtons(n)]);
+  }
+
+  // ---------- 課表 ----------
+  function showClassesDay(key) {
+    const classes = classesOn(load('classes'), key);
+    if (!load('classes').length) {
+      say('📚 還沒有課表。到計劃版的「課表」新增，今天的課就會出現在這裡。');
+      return;
+    }
+    say(`📚 ${dayLabel(key, today)}的課`);
+    if (!classes.length) say('　沒有課 🎉');
+    for (const c of classes) say(`${classLine(c)}${c.teacher ? `，${clip(c.teacher, 20)}` : ''}`);
+  }
+
+  function showTimetable() {
+    const all = load('classes').filter((c) => classStatus(c, today) !== 'ended' && c.days.length && c.start).sort(compareClasses);
+    if (!all.length) {
+      say('📚 還沒有課表。到計劃版的「課表」新增，今天的課就會出現在這裡。');
+      return;
+    }
+    say('📚 課表');
+    for (const d of orderedWeekdays(W)) {
+      const day = all.filter((c) => c.days.includes(d));
+      if (!day.length) continue;
+      say('', `星期${WEEKDAYS[d]}${d === weekdayOf(today) ? '（今天）' : ''}`);
+      for (const c of day) say(`${classLine(c)}${classStatus(c, today) === 'upcoming' ? `（${fmtShort(c.from)} 開始）` : ''}`);
     }
   }
 
@@ -520,7 +610,7 @@ function makeBot(ctx) {
   }
 
   function addDate(raw, prefix) {
-    const p = parseQuick(raw, { today, weekStart: settings.weekStart });
+    const p = parseQuick(raw, qopts);
     if (!p.date || !p.title) {
       say('要哪一天、什麼事？例如「倒數 12/20 回台灣」');
       return;
@@ -572,10 +662,10 @@ function makeBot(ctx) {
     }
     const shop = load('shopping').filter((i) => has(i.name, i.note, i.store));
     if (shop.length) out.push('', `🛒 購物（${shop.length}）`, ...shop.slice(0, 6).map((i) => `・${i.done ? '☑' : '☐'} ${i.name}${i.qty ? ` ${i.qty}` : ''}`));
+    const classes = load('classes').filter((c) => has(c.name, c.room, c.teacher, c.note));
+    if (classes.length) out.push('', `📚 課表（${classes.length}）`, ...classes.slice(0, 6).map((c) => `・${c.days.map((d) => WEEKDAYS[d]).join('、')} ${classLine(c).slice(1)}`));
     const friends = load('friends').filter((f) => has(f.name, f.note, f.group, ...f.likes, ...f.dislikes));
     if (friends.length) out.push('', `🎂 朋友（${friends.length}）`, ...friends.slice(0, 6).map((f) => `・${f.name}${f.birthday ? ` ${birthdayText(f.birthday)}` : ''}${f.likes.length ? `，喜歡 ${f.likes.slice(0, 4).join('、')}` : ''}`));
-    const journal = load('journal').filter((j) => has(j.text)).sort((a, b) => (a.id < b.id ? 1 : -1));
-    if (journal.length) out.push('', `📝 日記（${journal.length}）`, ...journal.slice(0, 4).map((j) => `・${fmtShort(j.id)} ${clip(j.text, 50)}`));
     const dates = load('dates').filter((d) => has(d.title, d.note));
     if (dates.length) out.push('', `⏳ 重要日子（${dates.length}）`, ...dates.slice(0, 4).map((d) => `・${d.title}（${fmtShort(d.date)}）`));
     if (!out.length) {
@@ -584,7 +674,7 @@ function makeBot(ctx) {
     }
     say(`🔍「${word}」`, ...out);
     setList(items);
-    quick = items.length ? ['完成 1', '今天'] : QUICK;
+    quick = items.length ? doneButtons(items.length) : [];
   }
 
   // ---------- 復原 ----------
@@ -597,20 +687,261 @@ function makeBot(ctx) {
     for (const op of last.undo) writes.push(op.op === 'update' ? { ...op, data: { ...op.data, updatedAt: now } } : op);
     state.last = null;
     say(`↩️ 已取消：${last.label}`);
-    quick = QUICK;
+    quick = [];
   }
 
+  // ---------- 一題一題問 ----------
+  const datePick = { label: '📅 選日期', pick: 'date', data: 'pick=date', initial: today };
+  const timePick = (date) => {
+    const next = date === today ? Math.min(23, new Date(now).getHours() + 1) : 9;
+    return { label: '⏰ 選時間', pick: 'time', data: 'pick=time', initial: `${pad2(next)}:00` };
+  };
+  const NO_DATE = /^(?:不限|沒有|不用|不知道|隨時|沒有期限|不用期限|沒期限|都可以|再說|之後再說|跳過|skip)$/i;
+  const NO_TIME = /^(?:整天|全天|一整天|不用|沒有|不知道|跳過|還不知道|未定|沒有時間|不用時間|skip)$/i;
+  const THIS_WEEK = /^(?:這週|這周|本週|本周|這禮拜|這個禮拜|這星期|這週內|這周內|本週內)$/;
+
+  // 看懂日期的回答（按了選擇器，或打「12/3」「下週二」「明天下午3點」）
+  const FILLER = /^[的吧喔哦呢啊好了嗎號日\s,，.。!！]*$/;
+  function dateAnswer(text, pick) {
+    if (pick && pick.date) return { date: pick.date, time: '' };
+    const p = parseQuick(text, qopts);
+    if (!p.date) return null;
+    if (p.title && !FILLER.test(p.title) && isCommand(text)) return null;
+    return { date: p.date, time: p.time, duration: p.duration };
+  }
+
+  // 新增行程：名稱 → 日期 → 時間
+  function eventStart(rest) {
+    if (rest) {
+      eventStep({ kind: 'event', step: 'name', data: {} }, rest, null);
+      return;
+    }
+    ask('event', 'name', {}, ['📅 新增行程', '行程名稱是？']);
+  }
+
+  function eventStep(flow, text, pick) {
+    const d = { ...flow.data };
+    if (flow.step === 'name') {
+      const p = parseQuick(text, qopts);
+      if (!p.title) {
+        ask('event', 'name', d, '名稱呢？例如「家教課」');
+        return true;
+      }
+      Object.assign(d, { title: p.title, date: p.date, time: p.time, duration: p.duration, priority: p.priority, tags: p.tags });
+    } else if (flow.step === 'date') {
+      const a = dateAnswer(text, pick);
+      if (!a) {
+        if (isCommand(text)) return false;
+        ask('event', 'date', d, '看不懂日期 😅 可以打「12/3」「下週二」，或按「📅 選日期」', ['今天', '明天', '後天', datePick]);
+        return true;
+      }
+      d.date = a.date;
+      if (a.time && !d.time) Object.assign(d, { time: a.time, duration: a.duration || d.duration });
+    } else if (flow.step === 'time') {
+      if (pick && pick.time) d.time = pick.time;
+      else if (NO_TIME.test(text)) d.time = '';
+      else {
+        const r = parseTimeRange(text, qopts);
+        if (!r) {
+          if (isCommand(text)) return false;
+          ask('event', 'time', d, '看不懂時間 😅 可以打「下午3點」「3點到5點」，或按「⏰ 選時間」', [timePick(d.date), '整天']);
+          return true;
+        }
+        d.time = r.time;
+        if (r.duration) d.duration = r.duration;
+      }
+      d.timeAsked = true;
+    }
+    if (!d.date) {
+      ask('event', 'date', d, `那「${clip(d.title, 20)}」要新增在幾月幾號？`, ['今天', '明天', '後天', datePick]);
+      return true;
+    }
+    if (!d.time && !d.timeAsked) {
+      ask('event', 'time', d, `${dayLabel(d.date, today)}，時間呢？`, [timePick(d.date), '整天']);
+      return true;
+    }
+    endFlow();
+    saveTask(d, { kind: '行程' });
+    return true;
+  }
+
+  // 新增任務：名稱 → 什麼時候要完成
+  function taskStart(rest) {
+    if (rest) {
+      taskStep({ kind: 'task', step: 'name', data: {} }, rest, null);
+      return;
+    }
+    ask('task', 'name', {}, ['✏️ 新增任務', '任務名稱是？']);
+  }
+
+  function taskStep(flow, text, pick) {
+    const d = { ...flow.data };
+    if (flow.step === 'name') {
+      const p = parseQuick(text, qopts);
+      if (!p.title) {
+        ask('task', 'name', d, '名稱呢？例如「交報告」');
+        return true;
+      }
+      Object.assign(d, { title: p.title, date: p.date, time: p.time, duration: p.duration, priority: p.priority, tags: p.tags });
+      if (!d.date) {
+        ask('task', 'due', d, `「${clip(d.title, 20)}」什麼時候要完成？`, ['今天', '明天', '這週', '不限', datePick]);
+        return true;
+      }
+    } else if (flow.step === 'due') {
+      if (NO_DATE.test(text)) d.date = '';
+      else if (THIS_WEEK.test(text)) d.date = addDays(weekStartKey(today, W), 6);
+      else {
+        const a = dateAnswer(text, pick);
+        if (!a) {
+          if (isCommand(text)) return false;
+          ask('task', 'due', d, '看不懂日期 😅 可以打「12/3」「下週二」「不限」，或按「📅 選日期」', ['今天', '明天', '這週', '不限', datePick]);
+          return true;
+        }
+        d.date = a.date;
+        if (a.time && !d.time) d.time = a.time;
+      }
+    }
+    endFlow();
+    saveTask(d);
+    quick.push({ label: '再新增一個', text: '新增任務' });
+    return true;
+  }
+
+  // 新增或完成任務：先列出還沒做完的，打號碼完成，或新增
+  function taskMenu() {
+    const n = listOpenTasks('📋 還沒做完的任務');
+    if (!n) {
+      say('　全部做完了 🎉', '');
+      ask('task', 'name', {}, '要新增任務嗎？任務名稱是？');
+      return;
+    }
+    say('', '做完了直接打號碼，例如「1」；要新增就按「＋新增任務」或直接打名字');
+    ask('taskmenu', 'pick', {}, [], [{ label: '＋新增任務', text: '新增任務' }, ...doneButtons(n)]);
+  }
+
+  // 清單打開的時候：打號碼＝完成，打別的＝新增
+  function menuStep(flow, text) {
+    const done = /^(?:完成|做完了?|打勾|買好了?|done)?\s*(\d+(?:[\s,，、和跟]+\d+)*)$/i.exec(text);
+    if (done) {
+      endFlow();
+      completeItems(nums(done[1]));
+      return true;
+    }
+    if (isCommand(text)) return false;
+    endFlow();
+    if (flow.kind === 'shopmenu') {
+      if (/^(?:新增購物|新增|＋新增|\+新增|加)$/.test(text)) ask('shop', 'items', {}, '要買什麼？可以一次打好幾樣，用頓號隔開，例如「牛奶、蛋 x2」');
+      else addShopping(text.replace(/^(?:買|要買)\s*/, ''));
+    } else if (/^(?:新增任務|新增|＋新增任務|\+新增任務|新任務)$/.test(text)) {
+      taskStart('');
+    } else {
+      taskStart(text);
+    }
+    return true;
+  }
+
+  function shopStep(flow, text) {
+    if (isCommand(text) && !/^買/.test(text)) return false;
+    endFlow();
+    addShopping(text.replace(/^(?:買|要買)\s*/, ''));
+    return true;
+  }
+
+  // 記帳：支出還是收入 → 記什麼 → 多少錢 → 哪一類
+  function moneyStart() {
+    ask('money', 'type', {}, '💰 記帳：支出還是收入？', [{ label: '💸 支出', text: '支出' }, { label: '💰 收入', text: '收入' }]);
+  }
+
+  function moneyCatGuess(title, type) {
+    const cats = catsOf(settings);
+    const p = parseMoney(`${title} ${type === 'in' ? '+' : '-'}1`, { ...qopts, cats });
+    return p.cat !== fallbackCat(type) ? p.cat : '';
+  }
+
+  function moneyStep(flow, text) {
+    const d = { ...flow.data };
+    const cats = catsOf(settings);
+    if (flow.step === 'type') {
+      if (/^(?:支出|花錢|花費|花了|付錢|out|💸\s*支出)$/i.test(text)) d.type = 'out';
+      else if (/^(?:收入|賺錢|進帳|入帳|收到錢|in|💰\s*收入)$/i.test(text)) d.type = 'in';
+      else {
+        const p = parseMoney(text, { ...qopts, cats });
+        if (p.amount > 0) {
+          endFlow();
+          saveMoney(p);
+          return true;
+        }
+        if (isCommand(text)) return false;
+        ask('money', 'type', d, '先選支出還是收入喔（也可以直接打「午餐 120」）', [{ label: '💸 支出', text: '支出' }, { label: '💰 收入', text: '收入' }]);
+        return true;
+      }
+      ask('money', 'title', d, d.type === 'in' ? '什麼收入？（例如：家教、薪水）' : '記什麼？（例如：午餐、捷運）');
+      return true;
+    }
+    if (flow.step === 'title') {
+      const p = parseMoney(text, { ...qopts, cats });
+      d.title = (p.title || text).slice(0, 100);
+      if (p.amount > 0) d.amount = p.amount;
+      if (p.date && p.date !== today) d.date = p.date;
+    } else if (flow.step === 'amount') {
+      const m = /(\d{1,3}(?:,\d{3})+|\d+)(?:[.．](\d{1,2}))?/.exec(text.replace(/\s+/g, ''));
+      const amount = m ? Number(m[1].replace(/,/g, '') + (m[2] ? `.${m[2]}` : '')) : 0;
+      if (!(amount > 0)) {
+        if (isCommand(text)) return false;
+        ask('money', 'amount', d, '請打數字，例如「120」');
+        return true;
+      }
+      d.amount = amount;
+    } else if (flow.step === 'cat') {
+      const list = cats.filter((c) => c.type === d.type);
+      const hit = list.find((c) => c.name === text || `${c.emoji} ${c.name}` === text) || list.find((c) => text.includes(c.name));
+      if (!hit) {
+        if (isCommand(text)) return false;
+        ask('money', 'cat', d, '選一個分類就好（沒有適合的選「其他」）', list.slice(0, 11).map((c) => ({ label: `${c.emoji} ${c.name}`, text: c.name })));
+        return true;
+      }
+      d.cat = hit.id;
+    }
+    if (!(d.amount > 0)) {
+      ask('money', 'amount', d, `「${clip(d.title, 20)}」多少錢？`);
+      return true;
+    }
+    if (!d.cat) d.cat = moneyCatGuess(d.title, d.type);
+    if (!d.cat) {
+      const list = cats.filter((c) => c.type === d.type);
+      ask('money', 'cat', d, '哪一類？', list.slice(0, 11).map((c) => ({ label: `${c.emoji} ${c.name}`, text: c.name })));
+      return true;
+    }
+    endFlow();
+    saveMoney({ type: d.type, amount: d.amount, cat: d.cat, title: d.title, date: d.date || today });
+    return true;
+  }
+
+  const FLOWS = { event: eventStep, task: taskStep, taskmenu: menuStep, shopmenu: menuStep, shop: shopStep, money: moneyStep };
+
   // ---------- 看懂一句話 ----------
-  const W = settings.weekStart;
   const ROUTES = [
     [/^(?:說明|幫助|help|指令|怎麼用|使用說明|功能|你會什麼|\?|？|hi|hello|嗨|哈囉|你好|安安)[!！。.~～\s]*$/i, () => say(HELP)],
     [/^(?:復原|取消|收回|撤銷|undo|剛剛那筆不要|剛剛那個不要)[!！。.\s]*$/i, () => undoLast()],
-    [/^(?:完成|做完了?|打勾|買好了?|done)\s*([\d\s,，、和跟]+)$/i, (m) => completeItems([...m[1].matchAll(/\d+/g)].map((x) => Number(x[0])).filter((n) => n > 0))],
+    [/^(?:不記了|不用了|算了|不要了)[!！。.\s]*$/, () => say('好 👌')],
+    [/^(?:新增行程|加行程|排行程|新行程|新增活動)(?:\s+([\s\S]+))?$/, (m) => eventStart((m[1] || '').trim())],
+    [/^(?:新增或完成任務|新增[／/]完成任務|新增完成任務|任務選單)$/, () => taskMenu()],
+    [/^(?:新增任務|加任務|新任務|新增待辦)(?:\s+([\s\S]+))?$/, (m) => taskStart((m[1] || '').trim())],
+    [/^(?:新增購物|加購物)$/, () => ask('shop', 'items', {}, '要買什麼？可以一次打好幾樣，用頓號隔開，例如「牛奶、蛋 x2」')],
+    [/^(?:記帳|記一筆|記帳本)[!！。.\s]*$/, () => moneyStart()],
+    [/^(?:完成|做完了?|打勾|買好了?|done)\s*([\d\s,，、和跟]+)$/i, (m) => completeItems(nums(m[1]))],
     [/^(?:完成|做完了?|打勾)\s+(.+)$/, (m) => completeByName(m[1].trim())],
-    [full('今天|今日|今天的|今日的'), () => showDay(today)],
+    [/^(今天|明天|後天)(?:的|有什麼|有哪些|有沒有|有)?課(?:嗎|呢)?[?？]?$/, (m) => showClassesDay(addDays(today, { 今天: 0, 明天: 1, 後天: 2 }[m[1]]))],
+    [full('課表|我的課表|這週的課|這週課表|這週有什麼課|全部的課|上課時間', ''), () => showTimetable()],
+    [full('今天|今日|今天的'), () => showDay(today)],
     [full('明天|明日'), () => showDay(addDays(today, 1))],
     [full('後天'), () => showDay(addDays(today, 2))],
     [full('昨天'), () => showDay(addDays(today, -1))],
+    [/^(\d{1,2})\s*[/／月]\s*(\d{1,2})\s*[日號号]?\s*(?:的)?(?:行程|有什麼|要做什麼|安排)?[?？]?$/, (m) => {
+      const p = parseQuick(`${m[1]}/${m[2]}`, qopts);
+      if (p.date) showDay(p.date);
+      else addTask(m[0]);
+    }],
     [full('這週|這周|本週|本周|這禮拜|這個禮拜|這星期|這個星期'), () => showRange(today, addDays(weekStartKey(today, W), 6), '這週')],
     [full('下週|下周|下禮拜|下個禮拜|下星期|下個星期'), () => {
       const start = addDays(weekStartKey(today, W), 7);
@@ -633,12 +964,11 @@ function makeBot(ctx) {
       const last = addDays(first, -1);
       showMoney(`${last.slice(0, 7)}-01`, last, `${Number(last.slice(5, 7))} 月`);
     }],
-    [full('(?:這個月|本月|這月)?(?:花了?多少錢?|的?花費|的?記帳|的?支出|的?帳|用了多少錢?)|記帳|帳本|花費|支出|開銷|這個月|本月', ''), () => {
+    [full('(?:這個月|本月|這月)?(?:花了?多少錢?|的?花費|的?記帳|的?支出|的?帳|用了多少錢?)|帳本|花費|支出|開銷|這個月|本月', ''), () => {
       showMoney(`${today.slice(0, 7)}-01`, today, `${Number(today.slice(5, 7))} 月（到今天）`);
     }],
     [full('生日|誰生日|誰快生日|最近誰生日|朋友生日|生日清單|最近的生日|快到的生日|朋友', ''), () => showBirthdays()],
     [full('重要日子|重要的日子|倒數|倒數日|紀念日', ''), () => showDates()],
-    [full('日記|最近的日記|今天的日記|心情', ''), () => showJournal()],
     [new RegExp(`^(?:查詢|搜尋|查|找|搜)${S}+(.+)$`), (m) => search(m[1].trim())],
     [new RegExp(`^(?:記帳|記一筆)${S}*([\\s\\S]+)$`), (m) => addMoney(m[1], { strict: true })],
     [/^(?:花了?|付了?|支出)(?=\s|\d|NT\$|\$|＄)\s*([\s\S]+)$/, (m) => addMoney(m[1], { strict: true })],
@@ -646,22 +976,50 @@ function makeBot(ctx) {
     [/^(?:[+＋\-－]\s*\d|NT\$\s*\d|[$＄]\s*\d)/, (m, t) => addMoney(t.replace(/^－/, '-').replace(/^＄/, '$'), { strict: true })],
     [new RegExp(`^(?:買|要買|購物|採買|補貨)${S}+([\\s\\S]+)$`), (m) => buy(m[1])],
     [/^買(?![了好到])([\s\S]+)$/, (m) => buy(m[1])],
-    [new RegExp(`^(?:日記|心情|今天心情|今日心情)${S}+([\\s\\S]+)$`), (m) => addJournal(m[1])],
     [new RegExp(`^(?:朋友|好友|新朋友)${S}+(.+)$`), (m) => addFriend(m[1])],
     [new RegExp(`^(重要日子|倒數|紀念日)${S}+(.+)$`), (m) => addDate(m[2], m[1])],
     [new RegExp(`^(?:任務|待辦|todo|提醒我?|記得)${S}+([\\s\\S]+)$`, 'i'), (m) => addTask(m[1])],
   ];
 
+  // 這句話是不是一個指令（問到一半時，用來判斷「這是回答」還是「換別的事」）
+  function isCommand(text) {
+    return !!text && (MENU_TEXTS.has(text) || ROUTES.some(([re]) => re.test(text)));
+  }
+
   // 「買機票 下週三」有日期，比較像任務；沒有日期才放購物清單
   function buy(rest) {
-    const p = parseQuick(rest, { today, weekStart: settings.weekStart });
+    const p = parseQuick(rest, qopts);
     if (p.date || p.time) addTask(`買${rest}`);
     else addShopping(rest);
   }
 
-  function route(text) {
+  function route(text, pick) {
+    let flow = state.flow || null;
+    if (flow && !(now - flow.at < FLOW_FOR)) {
+      endFlow();
+      flow = null;
+    }
+    if (flow) {
+      if (/^(?:取消|不用了|算了|不要了|不記了|cancel)[!！。.\s]*$/i.test(text) && !pick) {
+        endFlow();
+        say('好，不記了 👌');
+        return;
+      }
+      if (MENU_TEXTS.has(text) || /^(?:說明|help)$/i.test(text)) endFlow();
+      else if (FLOWS[flow.kind] && FLOWS[flow.kind](flow, text, pick)) return;
+      else endFlow();
+    }
+    if (pick) {
+      say('這個選擇已經過期了，再按一次選單就好。');
+      return;
+    }
     if (!text) {
       say(HELP);
+      return;
+    }
+    // 剛看過清單：直接打號碼就是完成
+    if (NUMS.test(text) && state.list?.length && now - (state.listAt || 0) < LIST_FOR) {
+      completeItems(nums(text));
       return;
     }
     for (const [re, fn] of ROUTES) {
@@ -677,6 +1035,6 @@ function makeBot(ctx) {
   return {
     route,
     say,
-    result: () => ({ reply: lines.join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 4900), quick, writes, state }),
+    result: () => ({ reply: lines.join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 4900), quick: quick.slice(0, 13), writes, state }),
   };
 }

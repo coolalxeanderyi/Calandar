@@ -1,4 +1,4 @@
-// 總覽：今天要做的事、本週任務、今天的習慣、進行中的目標、小月曆
+// 總覽：今天要做的事、本週任務、今天的心情、今天的課、進行中的目標、小月曆
 import { esc, todayKey, fmtMonthDay, fmtWeekday, weekKeys, addDays } from '../utils.js';
 import { greetFor } from '../greet.js';
 import { datesStrip, specialLines, openDateModal, openDatesManager } from '../datesui.js';
@@ -8,11 +8,12 @@ import { openWeatherPlace } from '../settings.js';
 import { icon, toast } from '../ui.js';
 import { store } from '../store.js';
 import {
-  isDone, compareTasks, goalProgress, deadlineInfo, activeHabits, isScheduled, listTasks, expandTasks, MOODS,
+  isDone, compareTasks, goalProgress, deadlineInfo, listTasks, expandTasks, MOODS, classesOn,
 } from '../model.js';
 import {
-  taskList, emptyState, habitCheck, progressBar, miniCalendar, goalsMap, eventList, quickAddField, quickPreview, addQuickTask,
+  taskList, emptyState, progressBar, miniCalendar, goalsMap, eventList, quickAddField, quickPreview, addQuickTask,
 } from '../components.js';
+import { classLine } from './timetable.js';
 import { eventsBetween } from '../gsync.js';
 import { mascot } from '../mascot.js';
 
@@ -32,15 +33,17 @@ export default {
     const overdue = items.filter((t) => !isDone(t) && t.date && t.date < today).sort(compareTasks);
     const todays = items.filter((t) => t.date === today).sort(byDoneThenOrder);
     const events = eventsBetween(today, today); // Google 日曆的行程
+    const classes = classesOn(state.classes, today); // 今天的課
     const left = overdue.length + todays.filter((t) => !isDone(t)).length;
     const allDone = todays.length > 0 && left === 0;
     const hour = new Date().getHours();
     const special = (state.dates || []).length > 0 && specialLines(state, today).length > 0;
     const mood = allDone || special ? 'happy' : hour >= 23 || hour < 5 ? 'sleepy' : 'smile';
+    const busy = [events.length ? `${events.length} 個行程` : '', classes.length ? `${classes.length} 堂課` : ''].filter(Boolean).join('、');
     const summary = left
-      ? `今天有 ${left} 件事要做${events.length ? `、${events.length} 個行程` : ''}，一件一件來就好。`
+      ? `今天有 ${left} 件事要做${busy ? `、${busy}` : ''}，一件一件來就好。`
       : allDone ? '今天的任務都完成了，辛苦了！'
-        : events.length ? `今天沒有排任務，有 ${events.length} 個行程。` : '今天沒有排任務，可以喘口氣。';
+        : busy ? `今天沒有排任務，有 ${busy}。` : '今天沒有排任務，可以喘口氣。';
 
     const week = weekKeys(today, weekStart);
     const weekTasks = items
@@ -48,16 +51,13 @@ export default {
       .filter((t) => ui.weekFilter === 'all' || t.priority === ui.weekFilter)
       .sort(byDoneThenOrder);
 
-    const habits = activeHabits(state.habits);
-    const todayHabits = habits.filter((h) => isScheduled(h, today));
-    const doneHabits = todayHabits.filter((h) => h.log[today]).length;
-
     const goals = state.goals
       .filter((g) => g.status === 'active')
       .sort((a, b) => (a.deadline || '9999') .localeCompare(b.deadline || '9999') || a.createdAt - b.createdAt)
       .slice(0, 4);
 
-    const note = state.journal.find((j) => j.id === today) || { mood: 0, text: '' };
+    const note = state.journal.find((j) => j.id === today) || { mood: 0 };
+    const nowMin = new Date().getHours() * 60 + new Date().getMinutes();
     const hi = greetFor(state.settings.userName);
     const specials = specialLines(state, today);
     const { weatherOn, weatherPlace } = state.settings;
@@ -123,35 +123,26 @@ export default {
 
         <aside class="dash-side">
           <section class="block block-mood" aria-labelledby="b-mood">
-            <header class="block-head"><h3 id="b-mood" class="tape tape-4"><span aria-hidden="true">📝</span>今天過得怎樣</h3></header>
+            <header class="block-head"><h3 id="b-mood" class="tape tape-4"><span aria-hidden="true">🌈</span>今天心情如何</h3>
+              <a class="block-link" href="#/calendar">以前的心情</a></header>
             <div class="block-body">
               <div class="mood-picks" role="group" aria-label="今天的心情">
                 ${MOODS.map(([v, emoji, label]) => `<button type="button" class="mood-pick${note.mood === v ? ' is-on' : ''}" aria-pressed="${note.mood === v}" data-action="set-mood" data-value="${v}" aria-label="心情：${label}" title="${label}"><span aria-hidden="true">${emoji}</span></button>`).join('')}
               </div>
-              <form class="note-line" data-submit="save-note">
-                <input name="text" data-keep="dash-note-${today}" data-change="save-note" value="${esc(note.text)}" placeholder="用一句話記下今天" maxlength="300" autocomplete="off" aria-label="今天的一句話">
-                <button class="btn small" type="submit">記下來</button>
-              </form>
             </div>
           </section>
 
-          <section class="block" aria-labelledby="b-habits">
+          <section class="block" aria-labelledby="b-classes">
             <header class="block-head">
-              <h3 id="b-habits" class="tape tape-3"><span aria-hidden="true">🌱</span>今天的習慣</h3>
-              ${todayHabits.length ? `<span class="block-count">${doneHabits} / ${todayHabits.length}</span>` : ''}
+              <h3 id="b-classes" class="tape tape-3"><span aria-hidden="true">📚</span>今天的課</h3>
+              ${state.classes.length ? '<a class="block-link" href="#/timetable">課表</a>' : ''}
             </header>
             <div class="block-body">
-              ${todayHabits.length
-                ? `<ul class="habit-lines">${todayHabits.map((h) => `
-                  <li class="habit-line${h.log[today] ? ' is-on' : ''}">
-                    <button type="button" class="habit-line-main" data-action="open-habit" data-id="${esc(h.id)}">
-                      <span class="habit-emoji" aria-hidden="true">${esc(h.emoji)}</span><span class="habit-name">${esc(h.name)}</span>
-                    </button>
-                    ${habitCheck(h, today)}
-                  </li>`).join('')}</ul>`
-                : habits.length
-                  ? emptyState('今天沒有排定的習慣。')
-                  : emptyState('還沒有習慣。', `<button type="button" class="btn small" data-action="new-habit">${icon('plus')}新增習慣</button>`)}
+              ${classes.length
+                ? `<ul class="class-lines">${classes.map((c) => classLine(c, today, { now: nowMin })).join('')}</ul>`
+                : state.classes.length
+                  ? emptyState('今天沒有課。')
+                  : emptyState('還沒有課表。', `<button type="button" class="btn small" data-action="new-class">${icon('plus')}新增課程</button>`)}
             </div>
           </section>
 
@@ -242,30 +233,9 @@ export default {
       ctx.clearDrafts(form);
       input.focus();
     },
-    'save-note'(form, e, ctx) {
-      saveNote(form.elements.text.value);
-      ctx.clearDrafts(form);
-      form.elements.text.blur();
-      toast(form.elements.text.value.trim() ? '已記下今天的一句話' : '已清掉今天的一句話');
-    },
-  },
-
-  change: {
-    'save-note'(el, e, ctx) {
-      ctx.forgetDrafts([el.dataset.keep]);
-      saveNote(el.value);
-    },
   },
 
   newTaskDefaults() {
     return { date: todayKey() };
   },
 };
-
-function saveNote(value) {
-  const today = todayKey();
-  const text = value.trim().slice(0, 300);
-  const cur = store.state.journal.find((j) => j.id === today);
-  if ((cur?.text || '') === text) return;
-  store.saveJournal(today, { text });
-}

@@ -1,17 +1,37 @@
 // 行事曆：月檢視（點日期看當天清單）、週檢視、日檢視（一小時一格的時間軸）；桌機可以把任務拖到別天
+// 課表的課、每天的心情也會顯示在這裡
 import {
   esc, todayKey, isDateKey, fmtMonthDay, fmtWeekday, fmtYearMonth, monthGrid, weekKeys,
   orderedWeekdays, WEEKDAYS, weekdayOf, addDays, toKey, fromKey,
 } from '../utils.js';
 import { icon } from '../ui.js';
-import { isDone, tasksByDate, expandTasks, compareTasks, endTime, repeatLabel, isRepeating } from '../model.js';
+import { isDone, tasksByDate, expandTasks, compareTasks, endTime, repeatLabel, isRepeating, classesOn, classTime, MOODS } from '../model.js';
+import { store } from '../store.js';
+import { tagVar } from '../tags.js';
 import { taskList, emptyState, goalsMap, occAttr, openTaskModal, eventList, evAttrs, evTimeText } from '../components.js';
 import { eventsBetween, groupByDay, bridgeOn } from '../gsync.js';
 import { tagMap, tagFilterBar } from '../tags.js';
+import { classLine } from './timetable.js';
 
 const ui = { mode: 'month', cursor: null, selected: null, tag: '' };
 // 篩選標籤時只看自己的任務，Google 日曆的行程先不顯示
 const events = (from, to) => (ui.tag ? [] : eventsBetween(from, to));
+// 課表的課（篩選標籤時一樣先不顯示）
+const classesFor = (state, key) => (ui.tag ? [] : classesOn(state.classes, key));
+
+// 心情：日期 → 1～5
+const moodsOf = (state) => new Map(state.journal.filter((j) => j.mood).map((j) => [j.id, j.mood]));
+const moodEmoji = (v) => MOODS[v - 1]?.[1] || '';
+const moodName = (v) => MOODS[v - 1]?.[2] || '';
+
+function moodPicks(key, cur) {
+  return `<div class="agenda-mood" role="group" aria-label="${fmtMonthDay(key)}的心情"><span class="list-label">心情</span>${MOODS.map(([v, emoji, label]) => `<button type="button" class="mood-pick small${cur === v ? ' is-on' : ''}" aria-pressed="${cur === v}" data-action="set-day-mood" data-date="${key}" data-value="${v}" aria-label="心情：${label}" title="${label}"><span aria-hidden="true">${emoji}</span></button>`).join('')}</div>`;
+}
+
+function classList(list, key) {
+  if (!list.length) return '';
+  return `<p class="list-label">${key === todayKey() ? '今天的課' : '這天的課'}</p><ul class="class-lines">${list.map((c) => classLine(c, key)).join('')}</ul>`;
+}
 
 function goalsByDeadline(goals) {
   const map = new Map();
@@ -44,7 +64,7 @@ function cellEntries(key, items, evs) {
   return entries.sort((a, b) => (a.order < b.order ? -1 : a.order > b.order ? 1 : 0));
 }
 
-function monthView(state, today, byDate, deadlines, evByDate) {
+function monthView(state, today, byDate, deadlines, evByDate, moods) {
   const { weekStart } = state.settings;
   const [y, m] = ui.cursor.split('-').map(Number);
   const weeks = monthGrid(y, m - 1, weekStart);
@@ -66,8 +86,10 @@ function monthView(state, today, byDate, deadlines, evByDate) {
     ].join(' ');
     const entries = cellEntries(key, items, evs);
     const shown = entries.slice(0, 3);
+    const mood = moods.get(key);
     return `<div class="${cls}" role="gridcell" data-action="cal-select" data-date="${key}" data-drop-date="${key}">
-      <button type="button" class="cal-num" data-action="cal-select" data-date="${key}" aria-pressed="${key === ui.selected}" aria-label="${fmtMonthDay(key)}${open ? `，${open} 個未完成任務` : ''}${evs.length ? `，${evs.length} 個行程` : ''}${goals.length ? `，${goals.length} 個目標到期` : ''}">${Number(key.slice(8))}</button>
+      <button type="button" class="cal-num" data-action="cal-select" data-date="${key}" aria-pressed="${key === ui.selected}" aria-label="${fmtMonthDay(key)}${open ? `，${open} 個未完成任務` : ''}${evs.length ? `，${evs.length} 個行程` : ''}${goals.length ? `，${goals.length} 個目標到期` : ''}${mood ? `，心情${moodName(mood)}` : ''}">${Number(key.slice(8))}</button>
+      ${mood ? `<span class="cal-mood" aria-hidden="true">${moodEmoji(mood)}</span>` : ''}
       <div class="cal-items">
         ${goalFlags(goals)}
         ${shown.map((e) => e.html).join('')}
@@ -81,6 +103,7 @@ function monthView(state, today, byDate, deadlines, evByDate) {
   const selTasks = byDate.get(sel) || [];
   const selEvs = evByDate.get(sel) || [];
   const selGoals = deadlines.get(sel) || [];
+  const selClasses = classesFor(state, sel);
   return `
     <div class="cal-month" role="grid" aria-label="${fmtYearMonth(y, m - 1)}">
       <div class="cal-row cal-head" role="row">${head}</div>
@@ -94,22 +117,27 @@ function monthView(state, today, byDate, deadlines, evByDate) {
           <button type="button" class="btn small" data-action="new-task" data-date="${sel}">${icon('plus')}新增任務</button>
         </div>
       </header>
+      ${sel <= today ? moodPicks(sel, moods.get(sel) || 0) : ''}
       ${selGoals.length ? `<div class="agenda-goals">${goalFlags(selGoals)}</div>` : ''}
+      ${classList(selClasses, sel)}
       ${selEvs.length ? eventList(selEvs, sel) : ''}
-      ${selTasks.length ? taskList(selTasks, { goalsById: goalsMap(), today, showDate: false }) : selEvs.length ? '' : emptyState('這天沒有任務。')}
+      ${selTasks.length ? `${selClasses.length ? '<p class="list-label">任務</p>' : ''}${taskList(selTasks, { goalsById: goalsMap(), today, showDate: false })}` : selEvs.length || selClasses.length ? '' : emptyState('這天沒有任務。')}
     </section>`;
 }
 
-function weekView(state, today, byDate, deadlines, evByDate) {
+function weekView(state, today, byDate, deadlines, evByDate, moods) {
   const keys = weekKeys(ui.cursor, state.settings.weekStart);
   return `<div class="cal-week">${keys.map((key) => {
     const items = byDate.get(key) || [];
     const evs = evByDate.get(key) || [];
     const goals = deadlines.get(key) || [];
     const wd = weekdayOf(key);
-    return `<section class="week-col${key === today ? ' is-today' : ''}${wd === 0 ? ' is-sun' : ''}" data-drop-date="${key}" aria-label="${fmtMonthDay(key)} ${fmtWeekday(key)}">
-      <header class="week-col-head"><span class="week-wd">${WEEKDAYS[wd]}</span><span class="week-num">${Number(key.slice(8))}</span></header>
+    const mood = moods.get(key);
+    const classes = classesFor(state, key);
+    return `<section class="week-col${key === today ? ' is-today' : ''}${wd === 0 ? ' is-sun' : ''}" data-drop-date="${key}" aria-label="${fmtMonthDay(key)} ${fmtWeekday(key)}${mood ? `，心情${moodName(mood)}` : ''}">
+      <header class="week-col-head"><span class="week-wd">${WEEKDAYS[wd]}</span><span class="week-num">${Number(key.slice(8))}</span>${mood ? `<span class="week-mood" aria-hidden="true">${moodEmoji(mood)}</span>` : ''}</header>
       ${goals.length ? `<div class="week-goals">${goalFlags(goals)}</div>` : ''}
+      ${classes.length ? `<ul class="week-classes">${classes.map((c) => `<li><button type="button" class="week-class" style="--cc:${tagVar(c.color)}" data-action="open-class" data-id="${esc(c.id)}"><span class="cal-time">${c.start}</span>${esc(c.name)}</button></li>`).join('')}</ul>` : ''}
       ${evs.length ? eventList(evs, key, { showCal: false }) : ''}
       <ul class="week-items">${items.map((t) => `
         <li class="week-item prio-${t.priority}${isDone(t) ? ' is-done' : ''}${t.occ ? ' is-repeat' : ''}"${dragAttrs(t)}>
@@ -133,7 +161,7 @@ const toMin = (hhmm) => {
 const pad2 = (n) => String(n).padStart(2, '0');
 
 // 時間重疊的任務和行程並排放（每個 block 都有 start、end，單位是分鐘）
-function layoutBlocks(blocks) {
+export function layoutBlocks(blocks) {
   blocks.sort((a, b) => a.start - b.start || b.end - a.end);
   let group = [];
   let groupEnd = -1;
@@ -178,17 +206,26 @@ function dayView(state, today, deadlines) {
     else evBlocks.push({ ev, start, end: Math.min(Math.max(end, start + 15), 24 * 60) });
   }
   const taskBlocks = timed.map((t) => ({ t, start: toMin(t.time), end: Math.min(toMin(t.time) + (t.duration || 60), 24 * 60) }));
-  const all = [...taskBlocks, ...evBlocks];
+  const classBlocks = classesFor(state, key).filter((c) => c.start).map((c) => ({ c, start: toMin(c.start), end: c.end ? toMin(c.end) : Math.min(toMin(c.start) + 50, 24 * 60) }));
+  const all = [...taskBlocks, ...evBlocks, ...classBlocks];
   const earliest = all.length ? Math.floor(Math.min(...all.map((b) => b.start)) / 60) : 7;
   const startHour = Math.min(7, earliest);
   const hours = [];
   for (let h = startHour; h < 24; h++) hours.push(h);
   const top = (min) => ((min - startHour * 60) / 60) * HOUR;
 
-  const blocks = layoutBlocks(all).map(({ t, ev, start, end, col, cols }) => {
+  const blocks = layoutBlocks(all).map(({ t, ev, c, start, end, col, cols }) => {
     const height = Math.max(((end - start) / 60) * HOUR - 4, 30);
     const short = height < 46;
     const box = `top:${top(start) + 2}px;height:${height}px;left:calc(${(col / cols) * 100}% + 4px);width:calc(${100 / cols}% - 8px)`;
+    if (c) {
+      return `<div class="day-block day-class${short ? ' is-short' : ''}" style="--cc:${tagVar(c.color)};${box}">
+        <button type="button" class="day-block-main" data-action="open-class" data-id="${esc(c.id)}">
+          <span class="day-block-title">📚 ${esc(c.name)}</span>
+          <span class="day-block-time">${classTime(c)}${c.room ? `・${esc(c.room)}` : ''}</span>
+        </button>
+      </div>`;
+    }
     if (ev) {
       return `<div class="day-block day-ev${short ? ' is-short' : ''}" style="--ev:${ev.color};${box}">
         <button type="button" class="day-block-main" data-action="open-gevent" data-ev="${esc(ev.key)}" data-start="${ev.startMs}">
@@ -265,6 +302,7 @@ export default {
     const deadlines = goalsByDeadline(state.goals);
     const [y, m] = ui.cursor.split('-').map(Number);
     const { weekStart } = state.settings;
+    const moods = moodsOf(fullState);
     let title;
     let byDate;
     let evByDate = new Map();
@@ -280,11 +318,12 @@ export default {
       byDate = tasksByDate(state.tasks, keys[0], keys[6]);
       evByDate = groupByDay(events(keys[0], keys[6]), keys[0], keys[6]);
     } else {
-      title = `${fmtMonthDay(ui.cursor)}<span class="view-sub">${fmtWeekday(ui.cursor)}${ui.cursor === today ? '，今天' : ''}</span>`;
+      const mood = moods.get(ui.cursor);
+      title = `${fmtMonthDay(ui.cursor)}<span class="view-sub">${fmtWeekday(ui.cursor)}${ui.cursor === today ? '，今天' : ''}${mood ? `<span class="day-mood" title="心情：${moodName(mood)}">${moodEmoji(mood)}</span>` : ''}</span>`;
     }
     const unit = { month: '個月', week: '週', day: '天' }[ui.mode];
-    const view = ui.mode === 'month' ? monthView(state, today, byDate, deadlines, evByDate)
-      : ui.mode === 'week' ? weekView(state, today, byDate, deadlines, evByDate) : dayView(state, today, deadlines);
+    const view = ui.mode === 'month' ? monthView(state, today, byDate, deadlines, evByDate, moods)
+      : ui.mode === 'week' ? weekView(state, today, byDate, deadlines, evByDate, moods) : dayView(state, today, deadlines);
     const tip = ui.mode === 'day'
       ? '提示：點空白時段可以在那個時間新增任務；拖曳任務可以改時間，拉方塊底部可以改長度；整天或還沒排日期的任務也可以拖進時間軸（手機請先長按再拖）。'
       : '提示：在電腦上可以直接把任務拖到別的日期（重複的任務除外）。';
@@ -333,6 +372,12 @@ export default {
         ui.selected = ui.cursor;
       }
       ctx.rerender();
+    },
+    'set-day-mood'(el) {
+      const key = el.dataset.date;
+      const v = Number(el.dataset.value);
+      const cur = store.state.journal.find((j) => j.id === key);
+      store.saveJournal(key, { mood: cur?.mood === v ? 0 : v });
     },
     'day-slot'(el) {
       openTaskModal(null, { date: ui.cursor, time: el.dataset.time, ...(ui.tag ? { tags: [ui.tag] } : {}) });

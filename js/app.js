@@ -6,9 +6,9 @@ import { icon, toast, confirmDialog, celebrateAt } from './ui.js';
 import { coverSVG } from './covers.js';
 import { createLocalBackend, hasLocalData, localItems, readLocalData } from './backend-local.js';
 import { createFirebase } from './backend-firebase.js';
-import { toStored, normalizeSettings, usesMascot, isDone, isScheduled, listTasks } from './model.js';
+import { toStored, normalizeSettings, usesMascot, isDone, listTasks } from './model.js';
 import { mascot } from './mascot.js';
-import { openTaskModal, openGoalModal, openHabitModal, openEventModal, updateQuickPreview, deleteTaskWithUndo } from './components.js';
+import { openTaskModal, openGoalModal, openEventModal, updateQuickPreview, deleteTaskWithUndo } from './components.js';
 import { moveTo } from './views/tasks.js';
 import { initTimeline, deferRender } from './timeline.js';
 import { initSwipe, deferSwipeRender } from './swipe.js';
@@ -22,8 +22,7 @@ import dashboard from './views/dashboard.js';
 import tasks from './views/tasks.js';
 import calendar from './views/calendar.js';
 import goals from './views/goals.js';
-import habits from './views/habits.js';
-import review from './views/review.js';
+import timetable, { openClassModal } from './views/timetable.js';
 import shopping from './views/shopping.js';
 import money from './views/money.js';
 import friends, { deleteFriend } from './views/friends.js';
@@ -35,17 +34,16 @@ import { setFormsEnv } from './formsui.js';
 const MODE_KEY = 'planner.v1.mode';
 const README_URL = 'https://github.com/coolalxeanderyi/Calandar#readme';
 
-const VIEWS = { '': dashboard, tasks, calendar, goals, habits, friends, shopping, money, review };
+const VIEWS = { '': dashboard, tasks, calendar, timetable, goals, friends, shopping, money };
 const NAV = [
   ['', '總覽', '🏠'],
   ['tasks', '任務', '✅'],
   ['calendar', '行事曆', '📅'],
+  ['timetable', '課表', '📚'],
   ['goals', '目標', '🎯'],
-  ['habits', '習慣', '🌱'],
   ['friends', '朋友', '🎁'],
   ['shopping', '購物', '🛒'],
   ['money', '記帳', '💰'],
-  ['review', '回顧', '📝'],
 ];
 const SYNC_TEXT = {
   synced: ['已同步', '資料已經存到雲端'],
@@ -308,7 +306,7 @@ function renderGate(kind, message = '') {
       <button type="button" class="btn" data-gate="demo">先試用</button>`;
     note = '試用模式的資料只存在這台裝置。設定好 Firebase 之後登入，可以把資料搬到你的帳號。';
   } else if (kind === 'login') {
-    text = '登入之後，你的任務、目標和習慣會在所有裝置之間同步。';
+    text = '登入之後，你的任務、課表和目標會在所有裝置之間同步。';
     actions = `<button type="button" class="btn primary btn-google" data-gate="signin">${icon('google')}用 Google 登入</button>
       <button type="button" class="btn ghost" data-gate="demo">先試用，不登入</button>`;
   } else if (kind === 'error') {
@@ -687,16 +685,6 @@ function cheerTask(el, id, occ = '') {
   }
 }
 
-function cheerHabit(el, id, key) {
-  const habit = find('habits', id);
-  if (!habit || habit.log[key]) return;
-  celebrateAt(el);
-  const today = todayKey();
-  if (key !== today) return;
-  const left = store.state.habits.filter((h) => !h.archived && h.id !== id && isScheduled(h, today) && !h.log[today]).length;
-  if (left === 0) toast('今天的習慣都打卡了！🌱');
-}
-
 const GLOBAL_ACTIONS = {
   'toggle-task': (el) => {
     const occ = el.dataset.occ || '';
@@ -722,15 +710,11 @@ const GLOBAL_ACTIONS = {
     if (t) openTaskModal(t);
   },
   'new-task': (el) => openTaskModal(null, { date: el.dataset.date || '' }),
-  'toggle-habit': (el) => {
-    cheerHabit(el, el.dataset.id, el.dataset.date);
-    store.toggleHabit(el.dataset.id, el.dataset.date);
+  'open-class': (el) => {
+    const c = find('classes', el.dataset.id);
+    if (c) openClassModal(c);
   },
-  'open-habit': (el) => {
-    const h = find('habits', el.dataset.id);
-    if (h) openHabitModal(h);
-  },
-  'new-habit': () => openHabitModal(),
+  'new-class': () => openClassModal(),
   'open-goal': (el) => {
     const g = find('goals', el.dataset.id);
     if (g) openGoalModal(g);
