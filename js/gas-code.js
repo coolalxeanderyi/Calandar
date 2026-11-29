@@ -5,7 +5,7 @@
 // 真的要改這裡的程式時，把 SCRIPT_VERSION 加一，設定裡會提醒使用者更新。
 import { BOT_SOURCE } from './linebot-bundle.js';
 
-export const SCRIPT_VERSION = 10;
+export const SCRIPT_VERSION = 11;
 
 // 第 4 版起有 LINE 機器人：它的大腦（js/linebot.js 打包好的）接在程式碼最後面
 // 第 5 版：LINE 的六格選單、一題一題問（日期、時間選擇器）
@@ -14,6 +14,7 @@ export const SCRIPT_VERSION = 10;
 // 第 8 版：所有的回覆都是圖文卡片（一題一題問、說明、配對、出錯也是）
 // 第 9 版：預設的選項（支出／收入、今天／明天、選日期…）直接放在卡片上
 // 第 10 版：同時間的訊息合成一則、逾期一鍵移走、在 LINE 改日期／時間／刪除、再提醒多幾種時間、睡前收尾
+// 第 11 版：則數快不夠時自動省著用（先留給每天的訊息）、一週最後一天的睡前收尾附上下週一覽
 export function scriptCode(key) {
   const head = TEMPLATE.replace('__PLANNER_KEY__', key).replace('__VERSION__', String(SCRIPT_VERSION));
   return `${head}\n// ---------- LINE 機器人的大腦（自動產生，跟計劃版網站用同一套解析，不用看懂） ----------\nvar matchMedia = function () { return { matches: false, addEventListener: function () {}, removeEventListener: function () {} }; };\n${BOT_SOURCE}\n`;
@@ -31,8 +32,9 @@ const TEMPLATE = String.raw`/**
  *     下面有六格選單，按「新增行程」「記帳」會一題一題問你；回覆是圖文卡片，按「完成」就打勾
  *   - 每天的訊息（在計劃版打開）：每天在你設定的時間，把問候、天氣和今天的安排傳到你的 LINE
  *   - 任務提醒（在計劃版打開）：照每個任務的「提醒」設定，時間到了在 LINE 提醒你
- *   - 睡前收尾（在計劃版打開）：晚上把今天還沒做完的傳給你，可以一鍵移到明天
- *     這幾個功能要每 5 分鐘看一次時間，所以會多問你一個「在你不在時執行」的權限；同時間要傳的會合成一則
+ *   - 睡前收尾（在計劃版打開）：晚上把今天還沒做完的傳給你，可以一鍵移到明天；星期日晚上附上下週一覽
+ *     這幾個功能要每 5 分鐘看一次時間，所以會多問你一個「在你不在時執行」的權限；同時間要傳的會合成一則，
+ *     LINE 每月免費的則數快不夠時會自動省著用：先留給每天的訊息，睡前收尾先停，不急的提醒不另外傳
  *
  * 它在你自己的 Google 帳號裡執行，只有知道下面那組密碼的計劃版能使用它。
  * 不要把這段程式、密碼和部署後的網址給別人。
@@ -579,7 +581,7 @@ function lineStatus_() {
     morning: setup ? morningStatus_() : null,
     remind: setup ? remindStatus_() : null,
     evening: setup ? eveningStatus_() : null,
-    quota: setup && prop_('lineUser') ? lineQuota_() : null,
+    quota: setup && prop_('lineUser') ? quotaStatus_() : null,
     site: prop_('siteUrl'),
   };
 }
@@ -864,18 +866,56 @@ function tickAll_() {
   } catch (err) {
     props_().setProperty('remindError', message_(err).slice(0, 300));
   }
-  if (rem) {
-    // 時間到的提醒；已經有東西要傳的話，15 分鐘內的也一起
-    var pick = rem.due.concat(parts.length || rem.due.length ? rem.soon : []);
-    var ctx = null;
-    for (var i = 0; i < pick.length && parts.length < 5; i++) {
+  var ctx = null;
+  var addReminders = function (list) {
+    for (var i = 0; i < list.length && parts.length < 5; i++) {
       if (!ctx) ctx = remindCtx_(rem.zone, now);
-      var part = remindPart_(pick[i], ctx, rem);
+      var part = remindPart_(list[i], ctx, rem);
       if (part) parts.push(part);
     }
+  };
+  if (rem) addReminders(rem.due); // 時間到的提醒
+  if (parts.length) {
+    // 則數快不夠了：這一次值不值得傳（每天的訊息一定傳）；要傳的話，15 分鐘內要提醒的也一起
+    var kinds = parts.map(function (p) { return p.kind; });
+    if (PlannerBot.quotaAllows(quotaNow_(kinds.indexOf('morning') >= 0), kinds)) {
+      if (rem) addReminders(rem.soon);
+      sendParts_(parts.slice(0, 5));
+    } else {
+      saveParts_(parts);
+    }
   }
-  if (parts.length) sendParts_(parts.slice(0, 5));
   if (rem) rem.save();
+}
+
+// 則數：還剩幾則、這個月還要留幾則給每天的訊息（withMorning：這一次就有每天的訊息，不用另外留）
+function quotaNow_(withMorning) {
+  var q = lineQuotaSafe_();
+  var mc = morningCfg_();
+  var t = morningNow_(mc);
+  var y = Number(t.day.slice(0, 4));
+  var mo = Number(t.day.slice(5, 7));
+  var days = new Date(Date.UTC(y, mo, 0)).getUTCDate() - Number(t.day.slice(8, 10)) + 1;
+  var mornings = mc.on ? days - 1 + (!withMorning && prop_('morningDay') !== t.day ? 1 : 0) : 0;
+  return PlannerBot.quotaPlan(q, mornings, days);
+}
+
+// 設定頁看的則數：用了幾則、這個月自動省下幾則、現在是不是在省著用
+function quotaStatus_() {
+  var q = lineQuota_();
+  var plan = quotaNow_(false);
+  var s = json_(prop_('quotaSaved'));
+  var month = morningNow_(morningCfg_()).day.slice(0, 7);
+  return { limit: q.limit, used: q.used, saved: s.month === month ? Number(s.n) || 0 : 0, tight: !!plan.tight };
+}
+
+// 為了省則數，這一次不傳：每一部分自己記下（不會再試），這個月省下的則數加一
+function saveParts_(parts) {
+  parts.forEach(function (p) { if (p.skip) p.skip(); });
+  var month = morningNow_(morningCfg_()).day.slice(0, 7);
+  var s = json_(prop_('quotaSaved'));
+  var n = s.month === month ? Number(s.n) || 0 : 0;
+  props_().setProperty('quotaSaved', JSON.stringify({ month: month, n: n + 1, at: Date.now() }));
 }
 
 // 一次傳出去；LINE 不收卡片的話全部改傳文字。每一部分自己記下結果（傳過了、出錯了）
@@ -921,6 +961,7 @@ function morningPart_() {
   var built = buildMorning_(cfg, t, { retryLater: mins(t.hm) - mins(cfg.time) < 60 });
   if (built.retry) return null;
   return {
+    kind: 'morning',
     key: 'morning|' + t.day,
     out: built.out,
     done: function (res, why) {
@@ -946,6 +987,7 @@ function eveningStatus_() {
   var cfg = eveningCfg_();
   cfg.day = prop_('eveningDay');
   cfg.none = prop_('eveningNone'); // 那一天都做完了，所以沒有傳
+  cfg.saved = prop_('eveningSaved'); // 那一天為了省則數沒有傳
   cfg.lastAt = Number(prop_('eveningAt')) || 0;
   cfg.lastError = prop_('eveningError');
   cfg.trigger = cfg.on ? morningHasTrigger_() : false;
@@ -993,6 +1035,8 @@ function eveningPart_() {
       settings: settings,
       state: {},
       load: function (col) { return fsList_(col); },
+      events: function (from, to) { return botEvents_(from, to, t.zone, settings); }, // 星期日的下週一覽才會用到
+      holiday: function (day) { return holidayName_(day, t.zone); },
       quota: lineQuotaSafe_(),
       site: prop_('siteUrl'),
       newId: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
@@ -1005,15 +1049,22 @@ function eveningPart_() {
     return null;
   }
   if (out.empty) {
-    // 今天的事都做完了：不傳（省則數）
+    // 今天的事都做完了（星期日的話，下週也沒有事）：不傳（省則數）
     p.setProperty('eveningDay', t.day);
     p.setProperty('eveningNone', t.day);
     p.deleteProperty('eveningError');
     return null;
   }
   return {
+    kind: 'evening',
     key: 'evening|' + t.day,
     out: out,
+    skip: function () {
+      // 則數快不夠了，睡前收尾先停
+      p.setProperty('eveningDay', t.day);
+      p.setProperty('eveningSaved', t.day);
+      p.deleteProperty('eveningError');
+    },
     done: function (res, why) {
       var r = sendResult_(res);
       if (r !== 'later') p.setProperty('eveningDay', t.day);
@@ -1092,8 +1143,15 @@ function remindPart_(c, ctx, rem) {
     newId: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
   }, item);
   return {
+    // 你按的再提醒、時間快到的提醒、前一天的提醒（不急：則數快不夠時不另外傳）
+    kind: c.snooze ? 'snooze' : Number(it.lead) >= PlannerBot.LATER_LEAD ? 'later' : 'remind',
     key: c.k,
     out: out,
+    skip: function () {
+      rem.sent.push(c.k);
+      rem.changed = true;
+      props_().setProperty('remindSavedAt', String(Date.now()));
+    },
     done: function (res, why) {
       var r = sendResult_(res);
       // 送到了、或 LINE 說不行（額度用完等等）：不再試；連線問題下次再試
@@ -1227,7 +1285,7 @@ function remindPlan_(zone, now) {
   var seen = {};
   tasks = tasks.filter(function (t) { return seen[t.id] ? false : (seen[t.id] = true); });
   var items = PlannerBot.remindItems(tasks, today, last).map(function (it) {
-    return { id: it.id, occ: it.occ, title: it.title, date: it.date, time: it.time, end: it.end, at: localMs_(it.at.date, it.at.hm, zone) };
+    return { id: it.id, occ: it.occ, title: it.title, date: it.date, time: it.time, end: it.end, lead: it.lead, at: localMs_(it.at.date, it.at.hm, zone) };
   }).filter(function (it) {
     return it.at > now - 30 * 60 * 1000 && it.at < now + 36 * 3600 * 1000;
   }).sort(function (a, b) { return a.at - b.at; }).slice(0, 80);
@@ -1304,7 +1362,7 @@ function lineReset_() {
   }
   ['lineToken', 'lineBot', 'lineKey', 'lineUser', 'lineUserName', 'linePair', 'lineState', 'lineError', 'lineLastAt', 'lineMenu', 'lineMenu2', 'lineMenuAt', 'lineMenuKey',
     'morning', 'morningDay', 'morningAt', 'morningError', 'morningRetry', 'remind', 'remindAt', 'remindError', 'remindSent', 'remindSnooze', 'siteUrl', 'lineLook',
-    'evening', 'eveningDay', 'eveningAt', 'eveningError', 'eveningNone',
+    'evening', 'eveningDay', 'eveningAt', 'eveningError', 'eveningNone', 'eveningSaved', 'quotaSaved', 'remindSavedAt',
     'fbProject', 'fbApiKey', 'fbUid', 'fbRefresh'].forEach(function (k) {
     p.deleteProperty(k);
   });

@@ -1700,3 +1700,4 @@ body.is-tl-dragging, body.is-tl-dragging * { cursor: grabbing !important; -webki
 .line-morning fieldset { margin-top: 10px; }
 .line-mo-sub { margin-left: 28px; color: var(--ink-2); font-size: calc(14px * var(--fs)); }
 .line-morning fieldset + .hint { margin-top: 10px; }
+.line-quota-more { margin: 2px 0 8px; }

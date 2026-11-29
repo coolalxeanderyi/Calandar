@@ -211,19 +211,24 @@ export function morning(ctx, cfg) {
 }
 
 // 睡前收尾：今天還沒做完的（沒有的話 empty 是 true，就不用傳）
-export const EVENING_DEFAULT = { on: false, time: '21:30', zone: '' };
+// week：一週的最後一天（星期一開始的話是星期日）晚上，附上下週一覽
+export const EVENING_DEFAULT = { on: false, time: '21:30', zone: '', week: true };
 export function eveningConfig(raw) {
   const r = raw && typeof raw === 'object' ? raw : {};
   return {
     on: r.on === true,
     time: /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(r.time) ? r.time : EVENING_DEFAULT.time,
     zone: morningConfig({ zone: r.zone }).zone,
+    week: r.week !== false,
   };
 }
-export function evening(ctx, cfg) {
+// 一週的最後一天（weekStart：0 星期日開始、1 星期一開始）
+export const weekEndDay = (weekStart) => ((weekStart === 0 ? 0 : 1) + 6) % 7;
+// opts.weekEnd：網站上的預覽，當作今天是一週的最後一天
+export function evening(ctx, cfg, opts = {}) {
   const bot = makeBot(ctx);
   try {
-    bot.evening(eveningConfig(cfg));
+    bot.evening(eveningConfig(cfg), opts || {});
   } catch (err) {
     bot.fail(`今天的收尾整理不出來：${err && err.message ? err.message : err}`);
   }
@@ -248,7 +253,8 @@ export function helpReply(ctx, intro = '', quick = []) {
 
 // ---------- 任務提醒（Apps Script 每 5 分鐘看一次） ----------
 // [from, to] 這幾天裡要提醒的任務（照每個任務的「提醒」設定，跟 Google 日曆的提醒一樣）
-// 回傳 [{ id, occ, title, date, time, end, at: { date, hm } }]，at 是那個時區要提醒的日期和時間
+// 回傳 [{ id, occ, title, date, time, end, lead, at: { date, hm } }]，at 是那個時區要提醒的日期和時間，
+// lead 是提早幾分鐘（180、1440 是「前一天」的提醒：不急，則數快不夠時就不另外傳）
 export function remindItems(rawTasks, from, to) {
   const tasks = (rawTasks || []).filter((d) => d && d.id).map((d) => ({ ...normalize('tasks', d), id: d.id }));
   const out = [];
@@ -259,11 +265,57 @@ export function remindItems(rawTasks, from, to) {
     const at = (t.time ? toMin(t.time) : 0) - m;
     out.push({
       id: t.id, occ: t.occ || '', title: clip(t.title, 60), date: t.date, time: t.time || '',
-      end: t.time && t.duration ? endTime(t) : '',
+      end: t.time && t.duration ? endTime(t) : '', lead: m,
       at: { date: addDays(t.date, Math.floor(at / 1440)), hm: fromMin(((at % 1440) + 1440) % 1440) },
     });
   }
   return out;
+}
+export const LATER_LEAD = 180; // 提早這麼多（分鐘）以上的提醒算「不急」
+
+// ---------- 則數省著用（LINE 免費方案每個月 200 則，用完就到下個月才能再傳） ----------
+// q：{ limit, used }（拿不到就是 null：照常傳）
+// mornings：這個月還要傳幾次每天的訊息（不算這一次）；days：今天到月底還有幾天（含今天）
+// 留給每天的訊息之後還剩 spare 則；剩的比天數少（tight）就開始省：睡前收尾先停、不急的提醒不另外傳，
+// 剩下的給時間快到的提醒；每天的訊息一定留著
+export function quotaPlan(q, mornings, days) {
+  if (!q || !(q.limit > 0) || !(q.used >= 0)) return { tight: false, spare: Infinity, left: Infinity };
+  const left = Math.max(0, q.limit - q.used);
+  const spare = left - Math.max(0, mornings || 0);
+  return { tight: spare <= Math.max(1, days || 1), spare, left };
+}
+// 這一次要不要傳。kinds：這次要傳的有哪些（morning 每天的訊息、evening 睡前收尾、remind 時間快到的提醒、
+// later 不急的提醒、snooze 你按的再提醒）。一次傳送只算 1 則，所以只要有一樣值得傳，其他的就一起傳
+export function quotaAllows(plan, kinds) {
+  const list = kinds || [];
+  if (list.includes('morning')) return true;
+  if (!plan || !plan.tight) return true;
+  if (!(plan.spare >= 1)) return false;
+  return list.some((k) => k === 'remind' || k === 'snooze');
+}
+
+// 照現在的設定，到月底大概會用到幾則（同時間的會合成一則、做完了的睡前收尾不會傳，所以實際上會少一點）
+// st：Apps Script 的 lineStatus（quota、morning、evening、remind）；today、hm：計劃版時區現在的日期和時間
+export function quotaForecast(st, rawTasks, today, hm) {
+  const q = st && st.quota;
+  if (!q || !(q.used >= 0) || !/^\d{4}-\d{2}-\d{2}$/.test(today || '') || !/^\d\d:\d\d$/.test(hm || '')) return null;
+  const [y, m] = today.split('-').map(Number);
+  const end = `${today.slice(0, 8)}${pad2(new Date(Date.UTC(y, m, 0)).getUTCDate())}`;
+  const days = diffDays(today, end) + 1;
+  const count = (c) => (c && c.on ? days - 1 + (c.day !== today && hm < c.time ? 1 : 0) : 0);
+  const mornings = count(st.morning);
+  const evenings = count(st.evening);
+  let reminders = 0;
+  if (st.remind && st.remind.on) {
+    const nowAt = `${today} ${hm}`;
+    // 下個月 1 號的「前一天」提醒也在這個月傳
+    for (const it of remindItems(rawTasks, today, addDays(end, 1))) {
+      const at = `${it.at.date} ${it.at.hm}`;
+      if (at > nowAt && it.at.date <= end) reminders++;
+    }
+  }
+  const total = q.used + mornings + evenings + reminders;
+  return { total, mornings, evenings, reminders, days, over: q.limit > 0 && total > q.limit };
 }
 
 // 提醒卡片：item 是 remindItems 的一項，再加上 startAt（任務開始的時間，毫秒）
@@ -1387,27 +1439,78 @@ function makeBot(ctx) {
   function quotaWarn() {
     const q = ctx.quota;
     if (!q || !(q.limit > 0) || !(q.used >= q.limit * 0.9)) return '';
-    return `⚠️ 這個月 LINE 已經用了 ${q.used}／${q.limit} 則，快用完了（每天的訊息、提醒都算；機器人回你的不算）`;
+    return `⚠️ 這個月 LINE 已經用了 ${q.used}／${q.limit} 則，快用完了，接下來會自動省著用（機器人回你的不算）`;
   }
 
   // ---------- 睡前收尾 ----------
   // 今天還沒做完的、逾期的；都做完了就不傳（empty）
+  // 一週的最後一天（cfg.week）：再附上下週一覽；今天都做完了，但下週有事，也照樣傳
   let empty = false;
-  function eveningCard() {
+  // 下週每天有幾件事（任務、Google 日曆的行程），最早的那一件，國定假日；還有下週的生日和重要日子
+  function weekAhead() {
+    const from = addDays(today, 1);
+    const to = addDays(today, 7);
+    const tasks = expandTasks(load('tasks'), from, to).filter((t) => !isDone(t)).sort(compareTasks);
+    const events = eventLines(from, to).filter((e) => e && typeof e === 'object');
+    const days = [];
+    let total = 0;
+    for (let k = from; k <= to; k = addDays(k, 1)) {
+      const ts = tasks.filter((t) => t.date === k);
+      const evs = events.filter((e) => e.date === k);
+      let holiday = '';
+      if (typeof ctx.holiday === 'function') {
+        try {
+          holiday = ctx.holiday(k) || '';
+        } catch {
+          holiday = '';
+        }
+      }
+      // 最先列出來的那一件：不是重複的優先（每週固定的運動、課就不用一直列），再來是有時間、比較早的
+      const rank = (x) => `${x.rep ? 1 : 0}${x.time ? `0${x.time}` : '1'}`;
+      const first = [
+        ...evs.map((e) => ({ time: e.allDay ? '' : e.time || '', title: e.title, rep: false })),
+        ...ts.map((t) => ({ time: t.time || '', title: t.title, rep: isRepeating(t) })),
+      ].sort((a, b) => (rank(a) < rank(b) ? -1 : rank(a) > rank(b) ? 1 : 0))[0] || null;
+      const n = ts.length + evs.length;
+      total += n;
+      days.push({ key: k, n, first, holiday });
+    }
+    return { from, to, days, total, dates: soonDates(7, 1) };
+  }
+  const weekDayText = (d, n = 14) => {
+    const parts = [];
+    if (d.holiday) parts.push(`🎌 ${clip(d.holiday, 8)}`);
+    parts.push(d.n ? `${d.n} 件` : '沒事');
+    if (d.first) parts.push(`${d.first.time ? `${d.first.time} ` : ''}${clip(d.first.title, n)}`);
+    return parts.join('・');
+  };
+  const weekDayLabel = (key) => `${WEEKDAYS[weekdayOf(key)]} ${fmtShort(key)}`;
+
+  function eveningCard(cfg = {}, opts = {}) {
     const tasks = load('tasks');
     const todays = expandTasks(tasks, today, today).filter((t) => !isDone(t)).sort(compareTasks);
     const overdue = tasks.filter((t) => !isRepeating(t) && !isDone(t) && t.date && t.date < today).sort(compareTasks);
-    if (!todays.length && !overdue.length) {
+    const weekMode = cfg.week !== false && (opts.weekEnd === true || weekdayOf(today) === weekEndDay(W));
+    const week = weekMode ? weekAhead() : null;
+    const weekAny = !!week && (week.total > 0 || week.dates.length > 0);
+    if (!todays.length && !overdue.length && !weekAny) {
       empty = true;
       say('🌙 今天的事都做完了 🎉');
       return;
     }
     const movable = todays.filter((t) => !isRepeating(t)).length + overdue.length;
     const sum = [todays.length ? `今天還有 ${todays.length} 件沒做完` : '今天的事都做完了', overdue.length ? `逾期 ${overdue.length} 件` : ''].filter(Boolean).join('，');
+    const weekSum = week ? (week.total ? `下週 ${week.total} 件` : '下週還沒排事情') : '';
+    const range = week ? `${fmtShort(week.from)}–${fmtShort(week.to)}` : '';
     const warn = quotaWarn();
     say('🌙 今天的收尾', sum);
     for (const t of todays) say(`☐ ${taskTitle(t)}`);
     if (overdue.length) say(`⚠️ 逾期 ${overdue.length} 項`);
+    if (week) {
+      say('', `📅 下週一覽（${range}）`);
+      for (const d of week.days) say(`${weekDayLabel(d.key)}：${weekDayText(d, 30)}`);
+      for (const d of week.dates) say(`${d.emoji} ${d.text}（${d.when}）`);
+    }
     if (warn) say('', warn);
     setCard(fit((lim) => {
       const body = [];
@@ -1422,16 +1525,25 @@ function makeBot(ctx) {
         if (overdue.length > lim.overdue) body.push(note(look, `還有 ${overdue.length - lim.overdue} 項，傳「待辦」看全部`));
       }
       if (todays.some((t) => isRepeating(t))) body.push(note(look, '🔁 重複的任務不用移，明天會照常出現'));
+      if (!todays.length && !overdue.length) body.push(line(look, '今天的事都做完了 🎉', { margin: 'none' }));
+      if (week) {
+        body.push(tag(look, `📅 下週一覽 ${range}`, look.tapes[0], { first: false }));
+        for (const d of week.days) body.push(timeRow(look, weekDayLabel(d.key), weekDayText(d, Math.min(lim.title, 14))));
+        if (week.dates.length) {
+          body.push(tag(look, '下週的生日和重要日子', look.tapes[1], { first: false }));
+          for (const d of week.dates) body.push(timeRow(look, d.emoji, d.text, { tail: d.when }));
+        }
+      }
       if (warn) body.push(note(look, warn, { margin: 'xl', color: look.accentText }));
       return bubble(look, {
-        head: header(look, '🌙 今天的收尾', sum),
+        head: header(look, '🌙 今天的收尾', week ? `${sum}・${weekSum}` : sum),
         body,
         foot: [
           movable ? button(look, '全部移到明天', postAction('全部移到明天', 'a=move&all=open&to=tomorrow', '沒做完的全部移到明天'), { primary: true }) : null,
-          button(look, '看明天', sayAction('看明天', '明天行程')),
+          week ? button(look, '看下週', sayAction('看下週', '下週行程')) : button(look, '看明天', sayAction('看明天', '明天行程')),
         ],
       });
-    }), `🌙 今天的收尾：${sum}`);
+    }), `🌙 今天的收尾：${sum}${week ? `・${weekSum}` : ''}`);
   }
 
   // ---------- 卡片上的「⋯」：改日期、改時間、移到今天／明天、刪除 ----------
@@ -1621,16 +1733,17 @@ function makeBot(ctx) {
   }
 
   // 7 天內的生日、重要日子（今天的排最前面）
-  function soonDates(within) {
+  // within 天內的生日和重要日子（from：從第幾天開始算，0 是今天）
+  function soonDates(within, from = 0) {
     const out = [];
     for (const f of load('friends')) {
       if (f.remind === false) continue;
       const info = birthdayInfo(f, today);
-      if (info && info.days <= within) out.push({ days: info.days, emoji: '🎂', text: `${clip(f.name, 20)} 生日${info.age ? `（${info.age} 歲）` : ''}`, when: info.days === 0 ? '今天！' : `還有 ${info.days} 天` });
+      if (info && info.days <= within && info.days >= from) out.push({ days: info.days, emoji: '🎂', text: `${clip(f.name, 20)} 生日${info.age ? `（${info.age} 歲）` : ''}`, when: info.days === 0 ? '今天！' : `還有 ${info.days} 天` });
     }
     for (const d of load('dates')) {
       const info = dateInfo(d, today);
-      if (!info || info.past || info.counting || info.days > within) continue;
+      if (!info || info.past || info.counting || info.days > within || info.days < from) continue;
       out.push({ days: info.days, emoji: emojiOf(d), text: `${clip(d.title, 24)}${info.small ? `（${info.small}）` : ''}`, when: info.isToday ? '今天！' : `還有 ${info.days} 天` });
     }
     return out.sort((a, b) => a.days - b.days).slice(0, 4);

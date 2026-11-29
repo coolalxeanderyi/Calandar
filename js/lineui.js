@@ -1,11 +1,11 @@
 // 設定 →「LINE 機器人」：連接你自己的 LINE 官方帳號（免費），在 LINE 傳訊息就能新增、查詢計劃版的資料。
 // 真正收訊息、回訊息的是你的 Apps Script（js/gas-code.js 的 LINE 那一段），這裡只負責一步一步設定。
 // LINE 的通行證只存在 Apps Script 裡，不會存進計劃版的資料或備份。
-import { esc, addDays } from './utils.js';
+import { esc, addDays, weekdayOf } from './utils.js';
 import { icon, toast, confirmDialog } from './ui.js';
 import { store } from './store.js';
 import { bridgeOn, bridgeCall, externalState, onExternalChange, eventsBetween } from './gsync.js';
-import { HELP, MORNING_SHOW, morningConfig, morning, eveningConfig, evening } from './linebot.js';
+import { HELP, MORNING_SHOW, morningConfig, morning, eveningConfig, evening, quotaForecast, weekEndDay } from './linebot.js';
 import { lookKey } from './lineflex.js';
 import { flexHtml } from './flexview.js';
 import { weatherFor } from './weather.js';
@@ -20,9 +20,10 @@ export const REMIND_VERSION = 7; // 兩頁的選單、卡片的主題橫幅、�
 export const ALLCARD_VERSION = 8; // 所有的回覆都是圖文卡片
 export const CHOICE_VERSION = 9; // 預設的選項放在卡片上
 export const TIDY_VERSION = 10; // 同時間的訊息合成一則、逾期一鍵移走、在 LINE 改任務、再提醒多幾種、睡前收尾
+export const SAVE_VERSION = 11; // 則數快不夠時自動省著用、星期日的睡前收尾附上下週一覽
 const POLL = 4000; // 等配對的時候，多久問一次 Apps Script
 
-const ui = { status: null, loading: false, error: '', busy: false, msg: '', msgTone: '', token: '', mo: null, moDirty: false };
+const ui = { status: null, loading: false, error: '', busy: false, msg: '', msgTone: '', token: '', mo: null, moDirty: false, evWeek: false };
 let poller = 0;
 let paintNow = () => {};
 
@@ -73,6 +74,12 @@ const oldForMorning = () => {
   const v = externalState().version;
   return !!v && v < MORNING_VERSION;
 };
+const oldForSave = () => {
+  const v = externalState().version;
+  return !!v && v < SAVE_VERSION;
+};
+// 一週的最後一天叫什麼（星期一開始的話是星期日）
+const weekEndName = () => (weekEndDay(store.state.settings.weekStart) === 0 ? '星期日' : '星期六');
 // 換新版 Apps Script 時，要多允許「在你不在時執行」（每天的訊息用）
 export const needsMorningAuth = oldForMorning;
 
@@ -156,7 +163,7 @@ function connected(st) {
   const bot = st.bot || {};
   return `<p class="settings-text gs-on">${icon('check')}已連接：${st.userName ? `${esc(st.userName)} 的 LINE` : '你的 LINE'} ⇄ ${esc(bot.name || '機器人')}${bot.basicId ? `（${esc(bot.basicId)}）` : ''}</p>
     <p class="hint">${st.lastAt ? `上次使用：${esc(when(st.lastAt))}` : '還沒傳過訊息，傳「說明」給它試試看。'}</p>
-    ${quotaLine(st.quota)}
+    ${quotaLine(st.quota, st)}
     ${st.lastError ? `<p class="gs-warn" role="status">最近一次出了問題：${esc(st.lastError)}。按「重新連接」通常就好了。</p>` : ''}
     ${menuBlock(st)}
     ${morningBlock(st)}
@@ -171,15 +178,28 @@ function connected(st) {
     </div>`;
 }
 
-// 這個月 LINE 傳了幾則（主動傳的才算：每天的訊息、任務提醒、試傳；機器人回你的不算）
-function quotaLine(q) {
+// 這個月 LINE 傳了幾則（主動傳的才算：每天的訊息、睡前收尾、任務提醒、試傳；機器人回你的不算）
+// 再照現在的設定估一下到月底會用到幾則；快不夠時 Apps Script 會自動省著用（第 11 版起）
+function quotaLine(q, st) {
   if (!q || !(q.used >= 0)) return '';
   const high = q.limit > 0 && q.used >= q.limit * 0.9;
   const pct = q.limit > 0 ? Math.min(100, Math.round((q.used / q.limit) * 100)) : 0;
+  const more = [];
+  const now = zoneNow(plannerZone(store.state.settings));
+  const fc = now && q.limit > 0 ? quotaForecast(st, store.state.tasks || [], now.day, now.hm) : null;
+  if (fc) {
+    const left = [['每天的訊息', fc.mornings], ['睡前收尾', fc.evenings], ['任務提醒', fc.reminders]].filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`);
+    const head = `照現在的設定，到月底大概會用到 ${fc.total} 則${left.length ? `（接下來還有${left.join('、')}）` : ''}`;
+    more.push(fc.over
+      ? `${head}，可能不夠。${oldForSave() ? `把 Apps Script 換成第 ${SAVE_VERSION} 版之後，快不夠時會自動省著用。` : '快不夠時會自動省著用：先留給每天早上的訊息，睡前收尾先停，「前一天」的提醒不另外傳。'}`
+      : `${head}，夠用。`);
+  }
+  if (q.tight) more.push('現在正在省著用：睡前收尾先停，「前一天」的提醒不另外傳，每天早上的訊息照常傳。');
+  if (q.saved > 0) more.push(`這個月已經自動省下 ${q.saved} 則。`);
   return `<div class="line-quota${high ? ' is-high' : ''}">
     ${q.limit > 0 ? `<span class="line-quota-bar" aria-hidden="true"><span style="width:${pct}%"></span></span>` : ''}
-    <span class="hint">這個月已經用了 ${q.used}${q.limit > 0 ? `／${q.limit}` : ''} 則${high ? '，快用完了' : ''}（每天的訊息、任務提醒、試傳都算；機器人回你的訊息不算）</span>
-  </div>`;
+    <span class="hint">這個月已經用了 ${q.used}${q.limit > 0 ? `／${q.limit}` : ''} 則${high ? '，快用完了' : ''}（每天的訊息、睡前收尾、任務提醒、試傳都算；機器人回你的訊息不算）</span>
+  </div>${more.length ? `<p class="hint line-quota-more" data-line-forecast>${more.map(esc).join('<br>')}</p>` : ''}`;
 }
 
 // 聊天室下面的選單（兩頁）：照現在的主題畫好，按一下就裝上
@@ -321,7 +341,8 @@ function eveningStatus(saved) {
   const zone = saved.zone || plannerZone(store.state.settings);
   const now = zoneNow(zone);
   if (now && saved.trigger !== null) {
-    if (saved.none && saved.none === now.day) out.push('<p class="hint">今天的事都做完了，所以今天沒有傳 🎉</p>');
+    if (saved.none && saved.none === now.day) out.push(`<p class="hint">今天的事都做完了${weekdayOf(now.day) === weekEndDay(store.state.settings.weekStart) && saved.week !== false ? '，下週也還沒排事情' : ''}，所以今天沒有傳 🎉</p>`);
+    if (saved.saved && saved.saved === now.day) out.push('<p class="hint">LINE 這個月的則數快不夠了，今天的睡前收尾先停（每天早上的訊息照常傳）。</p>');
     const tomorrow = saved.day === now.day || now.hm >= saved.time;
     out.push(`<p class="hint">下一則：${tomorrow ? '明天' : '今天'} ${esc(saved.time.replace(/^0/, ''))}（${esc(zoneCity(zone))}時間）${saved.lastAt ? `，上次傳送：${esc(when(saved.lastAt))}` : ''}</p>`);
   }
@@ -330,19 +351,27 @@ function eveningStatus(saved) {
 }
 
 // 睡前收尾的預覽：用網站上現在的資料（只在這裡看，不會傳出去）
+// 一週的最後一天會多一段下週一覽；平常的日子可以按「看星期日的樣子」先看看
 function evPreview(cfg, st) {
   const s = store.state.settings;
   const now = zoneNow(plannerZone(s));
   if (!now) return '';
+  const weekToday = weekdayOf(now.day) === weekEndDay(s.weekStart);
+  const canWeek = cfg.week && !oldForSave() && !weekToday;
+  const asWeek = canWeek && ui.evWeek;
   let out;
   try {
-    out = evening({ today: now.day, now: Date.now(), settings: s, state: {}, site: siteUrl(), load: (col) => store.state[col] || [], newId: () => 'preview' }, { ...cfg, on: true });
+    out = evening({ today: now.day, now: Date.now(), settings: s, state: {}, site: siteUrl(), load: (col) => store.state[col] || [], events: botEvents, newId: () => 'preview' }, { ...cfg, on: true }, { weekEnd: asWeek });
   } catch {
     return '';
   }
   const card = out.empty ? '<div class="fx-bubble fx-plain">今天的事都做完了 🎉 到時候不會傳（不會浪費則數）。</div>' : out.flex ? flexHtml(out.flex) : `<div class="fx-bubble fx-plain">${esc(out.reply || '')}</div>`;
+  const label = asWeek
+    ? `預覽：${weekEndName()}晚上 ${esc(cfg.time.replace(/^0/, ''))} 會收到的樣子（多了下週一覽，用現在的資料畫的）`
+    : `預覽：照現在的資料，${esc(cfg.time.replace(/^0/, ''))} 會收到的樣子`;
   return `<div class="line-preview">
-    <p class="line-preview-label">預覽：照現在的資料，${esc(cfg.time.replace(/^0/, ''))} 會收到的樣子</p>
+    <p class="line-preview-label">${label}</p>
+    ${canWeek ? `<div class="btn-row"><button type="button" class="btn small ghost" data-ev-week-preview aria-pressed="${asWeek}">${asWeek ? '看平常的樣子' : `看${weekEndName()}的樣子`}</button></div>` : ''}
     <div class="line-chat" data-line-ev-preview>
       <span class="line-chat-pic" aria-hidden="true">${mascot('smile', { size: 30 })}</span>
       <div class="line-chat-col"><span class="line-chat-name">${esc(st.bot?.name || '外接大腦')}</span>${card}</div>
@@ -360,6 +389,9 @@ function eveningBlock(st) {
     <h4 class="line-menu-title">睡前收尾</h4>
     <label class="gs-toggle"><input type="checkbox" data-ev-on${cfg.on ? ' checked' : ''}${ui.busy ? ' disabled' : ''}><span>每天晚上把今天還沒做完的傳給我</span></label>
     <div class="field line-mo-time"><label for="line-ev-time">幾點傳</label><input type="time" id="line-ev-time" data-ev-time value="${esc(cfg.time)}" required${ui.busy ? ' disabled' : ''}></div>
+    ${oldForSave()
+    ? `<p class="hint">把 Apps Script 換成第 ${SAVE_VERSION} 版之後，${weekEndName()}晚上還會附上下週一覽。</p>`
+    : `<label class="gs-toggle line-mo-sub"><input type="checkbox" data-ev-week${cfg.week ? ' checked' : ''}${ui.busy ? ' disabled' : ''}><span>${weekEndName()}晚上附上下週一覽：每天有幾件事、生日和重要日子（今天都做完了，下週有事也會傳）</span></label>`}
     <p class="hint">卡片上可以一個一個完成、改日期，或按「全部移到明天」。今天的事都做完了就不傳，不會浪費則數。時間跟每天的訊息一樣，照計劃版的時區（現在是${esc(zoneCity(plannerZone(store.state.settings)))}時間）。</p>
     ${eveningStatus(st.evening)}
     ${evPreview(cfg, st)}
@@ -504,15 +536,17 @@ export function bindLine(form, env) {
       });
       return;
     }
-    if (t.matches('[data-ev-on], [data-ev-time]')) {
+    if (t.matches('[data-ev-on], [data-ev-time], [data-ev-week]')) {
       // 睡前收尾：一改就存
       const cur = eveningConfig(ui.status?.evening || {});
       const next = {
         on: t.matches('[data-ev-on]') ? t.checked : cur.on,
         time: t.matches('[data-ev-time]') && /^\d\d:\d\d$/.test(t.value) ? t.value : cur.time,
+        week: t.matches('[data-ev-week]') ? t.checked : cur.week,
       };
       if (ui.busy) {
         if (t.matches('[data-ev-on]')) t.checked = cur.on;
+        if (t.matches('[data-ev-week]')) t.checked = cur.week;
         return;
       }
       const box = sec.querySelector('[data-line-body]');
@@ -524,7 +558,9 @@ export function bindLine(form, env) {
           if (err?.code === 'need-trigger-auth') throw new Error('Apps Script 還要一個權限才能每天晚上傳：打開 Apps Script，在上方選 test、按「執行」，允許「在你不在時執行」，再回來打開一次。');
           throw err;
         }
-        ui.msg = next.on ? `睡前收尾打開了：每天 ${next.time.replace(/^0/, '')} 會把今天還沒做完的傳給你。` : '已經關掉睡前收尾。';
+        ui.msg = t.matches('[data-ev-week]')
+          ? (next.week ? `${weekEndName()}晚上的睡前收尾會附上下週一覽。` : `${weekEndName()}晚上的睡前收尾不附下週一覽了。`)
+          : next.on ? `睡前收尾打開了：每天 ${next.time.replace(/^0/, '')} 會把今天還沒做完的傳給你。` : '已經關掉睡前收尾。';
         ui.msgTone = '';
       });
       return;
@@ -569,6 +605,10 @@ export function bindLine(form, env) {
         input.select();
         toast('沒辦法自動複製，請自己複製框框裡的網址');
       }
+    } else if (t.matches('[data-ev-week-preview]')) {
+      e.preventDefault();
+      ui.evWeek = !ui.evWeek;
+      paintNow();
     } else if (t.matches('[data-line-pair]')) {
       e.preventDefault();
       await run(t, async () => {
