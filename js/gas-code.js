@@ -5,13 +5,14 @@
 // 真的要改這裡的程式時，把 SCRIPT_VERSION 加一，設定裡會提醒使用者更新。
 import { BOT_SOURCE } from './linebot-bundle.js';
 
-export const SCRIPT_VERSION = 8;
+export const SCRIPT_VERSION = 9;
 
 // 第 4 版起有 LINE 機器人：它的大腦（js/linebot.js 打包好的）接在程式碼最後面
 // 第 5 版：LINE 的六格選單、一題一題問（日期、時間選擇器）
 // 第 6 版：圖文卡片（卡片上的按鈕）、每天自動傳訊息（要多一個「在你不在時執行」的權限）
 // 第 7 版：兩頁選單（分頁切換）、卡片的主題橫幅、任務提醒、國定假日不放課表、這個月已經傳了幾則
 // 第 8 版：所有的回覆都是圖文卡片（一題一題問、說明、配對、出錯也是）
+// 第 9 版：預設的選項（支出／收入、今天／明天、選日期…）直接放在卡片上
 export function scriptCode(key) {
   const head = TEMPLATE.replace('__PLANNER_KEY__', key).replace('__VERSION__', String(SCRIPT_VERSION));
   return `${head}\n// ---------- LINE 機器人的大腦（自動產生，跟計劃版網站用同一套解析，不用看懂） ----------\nvar matchMedia = function () { return { matches: false, addEventListener: function () {}, removeEventListener: function () {} }; };\n${BOT_SOURCE}\n`;
@@ -1162,7 +1163,7 @@ function lineEvent_(ev) {
   }
   var out;
   try {
-    out = botHandle_(act ? { act: act } : pick ? { pick: pick } : text);
+    out = botHandle_(act ? { act: act } : pick ? { pick: pick, data: String((pb && pb.data) || '') } : text);
     props_().deleteProperty('lineError');
   } catch (err) {
     var msg = message_(err);

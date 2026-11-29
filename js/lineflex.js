@@ -107,6 +107,8 @@ export const separator = (look, margin = 'lg') => ({ type: 'separator', margin, 
 
 // 按鈕的動作：送出一句話（聊天室會看到你按了什麼）、或悄悄送一段資料給機器人
 const label20 = (s) => clipText(s, 20);
+// 日期、時間選擇器（data 會跟著選好的日期、時間一起送回來）
+export const pickAction = (label, mode, data, initial = '') => ({ type: 'datetimepicker', label: label20(label), data: String(data).slice(0, 300), mode, ...(initial ? { initial } : {}) });
 export const sayAction = (label, msg = label) => ({ type: 'message', label: label20(label), text: clipText(msg, 300) });
 export const postAction = (label, data, shown) => ({ type: 'postback', label: label20(label), data: String(data).slice(0, 300), displayText: clipText(shown || label, 300) });
 
@@ -217,6 +219,47 @@ export function textBubble(look, raw, { label = '' } = {}) {
     if (byteSize(b) <= MAX_BYTES) return b;
   }
   return make(2);
+}
+
+// ---------- 卡片下面的選項（預設的選擇直接放在卡片上） ----------
+// items：[{ label, action, quiet }]；一排最多 3 個（剛好 4 個就排 2×2），quiet（取消）單獨一排、淡一點
+export function choiceButton(look, label, action, { quiet = false } = {}) {
+  return box('vertical', [text(label, { size: 'sm', weight: quiet ? 'regular' : 'bold', align: 'center', color: quiet ? look.ink3 : look.accentText })], {
+    flex: 1,
+    backgroundColor: quiet ? look.paper : look.wash,
+    borderColor: look.line,
+    borderWidth: '1px',
+    cornerRadius: '12px',
+    paddingAll: '8px',
+    action,
+  });
+}
+export function choiceRows(look, items) {
+  const main = items.filter((x) => !x.quiet);
+  const quiet = items.filter((x) => x.quiet);
+  // 字比較多（超過 5 個字）就一排兩個，免得被截掉
+  const per = main.length === 4 || main.some((x) => [...String(x.label)].length > 5) ? 2 : 3;
+  const rows = [];
+  for (let i = 0; i < main.length; i += per) {
+    rows.push(box('horizontal', main.slice(i, i + per).map((x) => choiceButton(look, x.label, x.action)), { spacing: 'sm', margin: rows.length ? 'sm' : 'none' }));
+  }
+  if (quiet.length) rows.push(box('horizontal', quiet.map((x) => choiceButton(look, x.label, x.action, { quiet: true })), { spacing: 'sm', margin: rows.length ? 'sm' : 'none' }));
+  return rows;
+}
+// 把選項加到卡片最下面（原本的按鈕還在，選項排在它下面）
+export function withChoices(look, b, rows) {
+  if (!b || !rows.length) return b;
+  let first = null;
+  if (b.footer) {
+    const { paddingAll, paddingTop, paddingBottom, paddingStart, paddingEnd, ...row } = b.footer;
+    first = row;
+  }
+  const all = first ? [first, ...rows.map((r, i) => (i === 0 ? { ...r, margin: 'sm' } : r))] : rows;
+  return {
+    ...b,
+    footer: box('vertical', all, { paddingAll: '12px', paddingTop: 'none' }),
+    styles: { ...(b.styles || {}), footer: { backgroundColor: look.paper } },
+  };
 }
 
 // 說明卡片的一列：左邊表情符號，右邊例子（粗體）和說明（小字）

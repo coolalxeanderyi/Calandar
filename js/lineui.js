@@ -18,6 +18,7 @@ export const MENU_VERSION = 5; // 六格選單、一題一題問
 export const MORNING_VERSION = 6; // 圖文卡片、每天的訊息
 export const REMIND_VERSION = 7; // 兩頁的選單、卡片的主題橫幅、任務提醒、國定假日
 export const ALLCARD_VERSION = 8; // 所有的回覆都是圖文卡片
+export const CHOICE_VERSION = 9; // 預設的選項放在卡片上
 const POLL = 4000; // 等配對的時候，多久問一次 Apps Script
 
 const ui = { status: null, loading: false, error: '', busy: false, msg: '', msgTone: '', token: '', mo: null, moDirty: false };

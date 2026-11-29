@@ -12,7 +12,7 @@ import {
   bridgeOn, pingBridge, refreshInfo, checkScriptUrl, newKey, externalState, pickerCalendars, onExternalChange, reloadExternal,
 } from './gsync.js';
 import { scriptCode, SCRIPT_VERSION } from './gas-code.js';
-import { lineSection, bindLine, repaintLine, needsLineUpdate, needsMorningAuth, saveLinePending, MENU_VERSION, MORNING_VERSION, REMIND_VERSION, ALLCARD_VERSION } from './lineui.js';
+import { lineSection, bindLine, repaintLine, needsLineUpdate, needsMorningAuth, saveLinePending, MENU_VERSION, MORNING_VERSION, REMIND_VERSION, ALLCARD_VERSION, CHOICE_VERSION } from './lineui.js';
 import { backupNow, backupState, onBackupChange, BACKUP_VERSION, CHANGES_VERSION } from './gsync.js';
 import { allTags, tagVar, colorName, ensureTags, renameTag, cycleTagColor, deleteTag, MAX_TAGS } from './tags.js';
 import { FONT_SIZES, fontScale, setFontScale } from './fontsize.js';
@@ -763,7 +763,7 @@ function bridgeStatus() {
     : `<p class="hint">${ext.infoError ? esc(ext.infoError) : '正在讀取你的日曆清單…'}</p>`;
   return `
     <p class="settings-text gs-on">${icon('check')}已連接，會自動同步。</p>
-    ${ext.version && ext.version < SCRIPT_VERSION ? `<p class="gs-warn" role="status">Apps Script 裡的程式有新版本了${ext.version < CHANGES_VERSION ? '：換成新的之後，你在 Google 日曆改了行程，這裡大約 30 秒內就會更新（現在要等 2 分鐘）' : ext.version < MENU_VERSION ? '：換成新的之後，LINE 機器人會有兩頁的選單、圖文卡片、任務提醒，也可以每天自動傳訊息給你' : ext.version < MORNING_VERSION ? '：換成新的之後，LINE 機器人會改用圖文卡片，也可以每天自動傳訊息給你' : ext.version < REMIND_VERSION ? '：換成新的之後，LINE 的選單變成兩頁（多了課表、這週行程、生日、查詢），卡片上有主題的圖案，也可以在 LINE 收到任務提醒，國定假日早上的訊息不放課表' : ext.version < ALLCARD_VERSION ? '：換成新的之後，LINE 機器人所有的回覆都會是圖文卡片（一題一題問的問題、說明、出錯的時候也是），生日和重要日子的卡片改成重要日子在上面' : ''}。請照下面「更新 Apps Script」的步驟換成新的程式碼。</p>` : ''}
+    ${ext.version && ext.version < SCRIPT_VERSION ? `<p class="gs-warn" role="status">Apps Script 裡的程式有新版本了${ext.version < CHANGES_VERSION ? '：換成新的之後，你在 Google 日曆改了行程，這裡大約 30 秒內就會更新（現在要等 2 分鐘）' : ext.version < MENU_VERSION ? '：換成新的之後，LINE 機器人會有兩頁的選單、圖文卡片、任務提醒，也可以每天自動傳訊息給你' : ext.version < MORNING_VERSION ? '：換成新的之後，LINE 機器人會改用圖文卡片，也可以每天自動傳訊息給你' : ext.version < REMIND_VERSION ? '：換成新的之後，LINE 的選單變成兩頁（多了課表、這週行程、生日、查詢），卡片上有主題的圖案，也可以在 LINE 收到任務提醒，國定假日早上的訊息不放課表' : ext.version < ALLCARD_VERSION ? '：換成新的之後，LINE 機器人所有的回覆都會是圖文卡片（一題一題問的問題、說明、出錯的時候也是），預設的選項直接放在卡片上，生日和重要日子的卡片改成重要日子在上面' : ext.version < CHOICE_VERSION ? '：換成新的之後，LINE 卡片上會直接有預設的選項可以按（例如記帳的支出／收入、新增行程的今天／明天／選日期）' : ''}。請照下面「更新 Apps Script」的步驟換成新的程式碼。</p>` : ''}
     ${ext.version >= CHANGES_VERSION ? '<p class="hint gs-live">你在 Google 日曆新增、修改或刪掉行程，計劃版開著的時候大約 30 秒內就會更新；切回計劃版時會馬上檢查。</p>' : ''}
     <fieldset class="field gs-cals"><legend>在計劃版顯示這些日曆的行程</legend>
       ${calList}

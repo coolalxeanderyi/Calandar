@@ -19,6 +19,7 @@ import { parseWeather, weatherLine } from './weather.js';
 import {
   lookOf, bubble, header, tag, taskRow, classRow, timeRow, kvRow, dayRow, note, line, bar, button, mix, separator,
   sayAction, postAction, text as ftext, fit, FIT_STEPS, textBubble, splitTitle, helpRow,
+  choiceRows, withChoices, pickAction, byteSize,
 } from './lineflex.js';
 
 export { weatherUrl } from './weather.js'; // Apps Script 問天氣用的網址（跟網站一樣）
@@ -185,12 +186,13 @@ export function handle(input, ctx) {
   const bot = makeBot(ctx);
   const obj = input && typeof input === 'object' ? input : null;
   const pick = obj ? obj.pick || null : null;
+  const pickData = obj && typeof obj.data === 'string' ? obj.data : '';
   const act = obj && typeof obj.act === 'string' ? obj.act : '';
   const raw = obj ? obj.text : input;
   const text = String(raw || '').replace(/　/g, ' ').replace(/\r/g, '').trim();
   try {
     if (act) bot.act(act);
-    else bot.route(text, pick);
+    else bot.route(text, pick, pickData);
   } catch (err) {
     bot.fail(`我卡住了：${err && err.message ? err.message : err}`);
   }
@@ -796,7 +798,10 @@ function makeBot(ctx) {
       const amt = fmtMoney(e.type === 'in' ? e.amount : -e.amount, e.currency || cur, { sign: true });
       say(`・${from === to ? '' : `${fmtShort(e.date)} `}${c.emoji} ${clip(e.title || c.name, 30)} ${amt}`);
     }
-    quick = ['今天花多少', '這個月花多少', '上個月花多少'];
+    // 其他時段（現在看的這個就不用再放）
+    const thisMonth = from === `${today.slice(0, 7)}-01` && to === today;
+    quick = [from === today && to === today ? '' : '今天花多少', thisMonth ? '' : '這個月花多少', '上個月花多少'].filter(Boolean);
+    if (title.endsWith(' 月') && !thisMonth) quick = quick.filter((q) => q !== '上個月花多少');
     // 卡片：支出（有預算就看還剩多少）、收入、結餘、花最多的、最近幾筆
     const month = from.slice(0, 7);
     const wholeMonth = from === `${month}-01` && to.slice(0, 7) === month && from !== to;
@@ -1184,7 +1189,18 @@ function makeBot(ctx) {
     if (p.a === 'done' && p.id) actDone(p.id, /^\d{4}-\d{2}-\d{2}$/.test(p.occ || '') ? p.occ : '');
     else if (p.a === 'buy' && p.id) actBuy(p.id);
     else if (p.a === 'snooze') say('好，等一下再提醒你 ⏰');
+    else if (p.a === 'say') actSay(p.f, p.t || '');
     else say('這個按鈕已經不能用了，再按一次選單就好。');
+  }
+
+  // 一題一題問的卡片上的選項：只有最新那一題的有用（舊卡片上的按了會說過期，不會被當成一句話）
+  function actSay(stamp, value) {
+    const flow = state.flow;
+    if (!flow || String(flow.at) !== String(stamp) || !(now - flow.at < FLOW_FOR) || !value) {
+      say('這個選項已經過期了', '　用最新的那一張卡片，或重新按選單就好。');
+      return;
+    }
+    route(value, null);
   }
 
   function actDone(id, occ) {
@@ -1691,11 +1707,16 @@ function makeBot(ctx) {
     else addShopping(rest);
   }
 
-  function route(text, pick) {
+  function route(text, pick, pickData = '') {
     let flow = state.flow || null;
     if (flow && !(now - flow.at < FLOW_FOR)) {
       endFlow();
       flow = null;
+    }
+    const stamp = pick ? /(?:^|&)f=(\d+)/.exec(pickData || '') : null;
+    if (stamp && (!flow || String(flow.at) !== stamp[1])) {
+      say('這個選擇已經過期了', '　用最新的那一張卡片，或重新按選單就好。');
+      return;
     }
     if (flow) {
       if (/^(?:取消|不用了|算了|不要了|不記了|cancel)[!！。.\s]*$/i.test(text) && !pick) {
@@ -1730,6 +1751,20 @@ function makeBot(ctx) {
     addTask(text);
   }
 
+  // 一個選項變成卡片上的按鈕：一題一題問的（stamp）用 postback，按了會檢查是不是最新那一題；其他的就是送出那句話
+  function choiceOf(q, stamp) {
+    if (q && typeof q === 'object' && q.pick) {
+      return { label: q.label, action: pickAction(q.label, q.pick === 'time' ? 'time' : 'date', stamp ? `pick=${q.pick}&f=${stamp}` : q.data || `pick=${q.pick}`, q.initial || '') };
+    }
+    const label = String(typeof q === 'object' && q ? q.label || q.text : q);
+    const value = String(typeof q === 'object' && q ? q.text || q.label : q);
+    return {
+      label,
+      quiet: value === CANCEL.text,
+      action: stamp ? postAction(label, `a=say&f=${stamp}&t=${encodeURIComponent(value)}`, value) : sayAction(label, value),
+    };
+  }
+
   // 每一則回覆都是卡片：沒有特別設計的，就把文字排成卡片（一題一題問的時候，上面放是哪一種）
   function autoCard(reply) {
     const flow = state.flow && state.flow.at === now ? FLOW_LABEL[state.flow.kind] || '' : '';
@@ -1757,11 +1792,22 @@ function makeBot(ctx) {
     result: () => {
       const reply = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 4900);
       const auto = !card && reply ? autoCard(reply) : null;
+      let flex = card || (auto ? auto.flex : null);
+      let send = (card ? cardQuick : quick).slice(0, 13);
+      // 預設的選項直接放在卡片下面（一題一題問的選項綁著這一題）；放不下（卡片太大）才用下面的快速按鈕
+      if (flex && send.length) {
+        const stamp = !card && state.flow && state.flow.at === now ? now : 0;
+        const more = withChoices(look, flex, choiceRows(look, send.map((q) => choiceOf(q, stamp))));
+        if (byteSize(more) <= 9900) {
+          flex = more;
+          send = [];
+        }
+      }
       return {
         reply,
-        quick: (card ? cardQuick : quick).slice(0, 13),
+        quick: send,
         textQuick: quick.slice(0, 13),
-        flex: card || (auto ? auto.flex : null),
+        flex,
         alt: card ? alt : auto ? auto.alt : '',
         writes,
         state,
