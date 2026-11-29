@@ -17,9 +17,9 @@ import { addDays, diffDays, fmtShort, weekdayOf, weekStartKey, orderedWeekdays, 
 import { friendFor, mergeResponse } from './forms.js';
 import { parseWeather, weatherLine } from './weather.js';
 import {
-  lookOf, bubble, header, tag, taskRow, classRow, timeRow, kvRow, dayRow, note, line, bar, button, mix, separator,
+  lookOf, bubble, header, tag, taskRow, classRow, timeRow, kvRow, dayRow, note, line, bar, button, mix, separator, box,
   sayAction, postAction, text as ftext, fit, FIT_STEPS, textBubble, splitTitle, helpRow,
-  choiceRows, withChoices, pickAction, byteSize,
+  choiceRows, withChoices, pickAction, byteSize, choiceButton,
 } from './lineflex.js';
 
 export { weatherUrl } from './weather.js'; // Apps Script 問天氣用的網址（跟網站一樣）
@@ -191,7 +191,7 @@ export function handle(input, ctx) {
   const raw = obj ? obj.text : input;
   const text = String(raw || '').replace(/　/g, ' ').replace(/\r/g, '').trim();
   try {
-    if (act) bot.act(act);
+    if (act) bot.act(act, pick);
     else bot.route(text, pick, pickData);
   } catch (err) {
     bot.fail(`我卡住了：${err && err.message ? err.message : err}`);
@@ -206,6 +206,26 @@ export function morning(ctx, cfg) {
     bot.morning(morningConfig(cfg));
   } catch (err) {
     bot.fail(`早安！今天的安排整理不出來：${err && err.message ? err.message : err}`);
+  }
+  return bot.result();
+}
+
+// 睡前收尾：今天還沒做完的（沒有的話 empty 是 true，就不用傳）
+export const EVENING_DEFAULT = { on: false, time: '21:30', zone: '' };
+export function eveningConfig(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  return {
+    on: r.on === true,
+    time: /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(r.time) ? r.time : EVENING_DEFAULT.time,
+    zone: morningConfig({ zone: r.zone }).zone,
+  };
+}
+export function evening(ctx, cfg) {
+  const bot = makeBot(ctx);
+  try {
+    bot.evening(eveningConfig(cfg));
+  } catch (err) {
+    bot.fail(`今天的收尾整理不出來：${err && err.message ? err.message : err}`);
   }
   return bot.result();
 }
@@ -292,6 +312,10 @@ function makeBot(ctx) {
     if (card) cardQuick.push(q);
   };
   const doneAct = (t) => postAction('完成', `a=done&id=${encodeURIComponent(t.id)}${t.occ ? `&occ=${t.occ}` : ''}`, `完成「${clip(t.title, 20)}」`);
+  // 「⋯」：改日期、改時間、移到今天／明天、刪除
+  const moreAct = (t) => postAction('⋯', `a=menu&id=${encodeURIComponent(t.id)}${t.occ ? `&occ=${t.occ}` : ''}`, `改「${clip(t.title, 20)}」`);
+  // 逾期的任務：全部移到今天／明天（卡片上的一排小按鈕）
+  const moveAllRow = (all, choices) => box('horizontal', choices.map(([label, to, shown]) => choiceButton(look, label, postAction(label, `a=move&all=${all}&to=${to}`, shown))), { spacing: 'sm', margin: 'md' });
   const taskTitle = (t, n = 60) => `${t.time ? `${t.time} ` : ''}${clip(t.title, n)}${t.priority === 'high' ? ' ❗' : ''}`;
   const evTime = (e) => (e.allDay ? '整天' : e.end ? `${e.time}–${e.end}` : e.time);
   const classSub = (c) => [c.room, c.teacher].filter(Boolean).map((x) => clip(x, 20)).join('・');
@@ -493,13 +517,14 @@ function makeBot(ctx) {
     if (taskLabel) {
       section(taskLabel, look.tapes[1]);
       if (!list.length) body.push(line(look, '沒有排任務'));
-      for (const t of list.slice(0, lim.tasks)) body.push(taskRow(look, taskTitle(t, lim.title), { done: isDone(t), action: doneAct(t) }));
+      for (const t of list.slice(0, lim.tasks)) body.push(taskRow(look, taskTitle(t, lim.title), { done: isDone(t), action: doneAct(t), more: moreAct(t) }));
       more(list.length, lim.tasks, '項', '，到網站上看');
     }
     if (overdue.length) {
       section(`逾期 ${overdue.length} 項`, softAccent);
-      for (const t of overdue.slice(0, lim.overdue)) body.push(taskRow(look, taskTitle(t, lim.title), { action: doneAct(t), sub: `原本是 ${dayLabel(t.date, today)}` }));
+      for (const t of overdue.slice(0, lim.overdue)) body.push(taskRow(look, taskTitle(t, lim.title), { action: doneAct(t), more: moreAct(t), sub: `原本是 ${dayLabel(t.date, today)}` }));
       more(overdue.length, lim.overdue, '項', '，傳「待辦」看全部');
+      body.push(moveAllRow('overdue', [['全部移到今天', 'today', '逾期的全部移到今天'], ['全部移到明天', 'tomorrow', '逾期的全部移到明天']]));
     }
     const evs = events.filter((e) => typeof e !== 'string');
     if (events.length) {
@@ -570,7 +595,7 @@ function makeBot(ctx) {
             hidden++;
             continue;
           }
-          body.push(taskRow(look, taskTitle(t, lim.title), { done: isDone(t), action: doneAct(t) }));
+          body.push(taskRow(look, taskTitle(t, lim.title), { done: isDone(t), action: doneAct(t), more: moreAct(t) }));
           shown++;
         }
         for (const e of evs.slice(0, 2)) body.push(timeRow(look, evTime(e), `🗓 ${clip(e.title, lim.title)}`));
@@ -627,10 +652,11 @@ function makeBot(ctx) {
         body.push(tag(look, `${label}（${list.length}）`, color, { first: !body.length }));
         const n = Math.min(Math.max(1, lim.items - shown), Math.ceil(lim.items / 2), list.length);
         for (const t of list.slice(0, n)) {
-          body.push(taskRow(look, taskTitle(t, lim.title), { action: doneAct(t), sub: withDate && t.date ? dayLabel(t.date, today) : '' }));
+          body.push(taskRow(look, taskTitle(t, lim.title), { action: doneAct(t), more: moreAct(t), sub: withDate && t.date ? dayLabel(t.date, today) : '' }));
           shown++;
         }
         if (list.length > n) body.push(note(look, `還有 ${list.length - n} 項，到網站上看`));
+        if (list === groups.overdue) body.push(moveAllRow('overdue', [['全部移到今天', 'today', '逾期的全部移到今天'], ['全部移到明天', 'tomorrow', '逾期的全部移到明天']]));
       };
       section('逾期', groups.overdue, softAccent, true);
       section('今天', groups.todays, look.tapes[0], false);
@@ -1174,7 +1200,7 @@ function makeBot(ctx) {
   // ---------- 卡片上的按鈕 ----------
   // data 像 a=done&id=…&occ=2026-11-28（完成任務，重複的任務帶著是哪一天）、a=buy&id=…（買好了）
   // 舊的卡片也能按：用 id 找，不是用號碼，所以不會按錯
-  function act(data) {
+  function act(data, pick = null) {
     const p = {};
     for (const part of String(data).split('&')) {
       const i = part.indexOf('=');
@@ -1190,6 +1216,11 @@ function makeBot(ctx) {
     else if (p.a === 'buy' && p.id) actBuy(p.id);
     else if (p.a === 'snooze') say('好，等一下再提醒你 ⏰');
     else if (p.a === 'say') actSay(p.f, p.t || '');
+    else if (p.a === 'menu' && p.id) actMenu(p.id, /^\d{4}-\d{2}-\d{2}$/.test(p.occ || '') ? p.occ : '');
+    else if (p.a === 'edit' && p.id) actEdit(p.id, p.f, pick);
+    else if (p.a === 'move' && (p.id || p.all)) actMove(p);
+    else if (p.a === 'del' && p.id) actDel(p.id, p.ok === '1');
+    else if (p.a === 'keep') say('好，留著 👍');
     else say('這個按鈕已經不能用了，再按一次選單就好。');
   }
 
@@ -1304,6 +1335,11 @@ function makeBot(ctx) {
       extra.push(tag(look, '快到的日子', look.tapes[0], { first: false }));
       for (const d of soon) extra.push(timeRow(look, d.emoji, d.text, { tail: d.when }));
     }
+    const warn = quotaWarn();
+    if (warn) {
+      say('', warn);
+      extra.push(note(look, warn, { margin: 'xl', color: look.accentText }));
+    }
     const nothing = !classes.length && !list.length && !(overdue.length && !evening) && !events.length;
     const head = header(look, hello, `${when}・${sum}`, weather ? [ftext(`${weather.emoji} ${weather.text}`, { size: 'sm', color: look.ink2, margin: 'md', wrap: true })] : []);
     setCard(fit((lim) => {
@@ -1340,9 +1376,217 @@ function makeBot(ctx) {
       ],
       foot: [
         button(look, '完成', postAction('完成', `a=done&id=${id}${occ}`, `完成「${clip(title, 20)}」`), { primary: true }),
-        button(look, '10 分鐘後再提醒', postAction('10 分鐘後再提醒', `a=snooze&id=${id}${occ}&m=10`, '10 分鐘後再提醒我')),
       ],
     }), `⏰ ${lead}：${title}（${when}）`);
+    // 再提醒：10 分鐘、30 分鐘、1 小時、明天早上
+    const later = [['再 10 分鐘', '10', '10 分鐘後再提醒我'], ['再 30 分鐘', '30', '30 分鐘後再提醒我'], ['再 1 小時', '60', '1 小時後再提醒我'], ['明天早上', 'tomorrow', '明天早上再提醒我']];
+    card = withChoices(look, card, choiceRows(look, later.map(([label, m, shown]) => ({ label, action: postAction(label, `a=snooze&id=${id}${occ}&m=${m}`, shown) }))));
+  }
+
+  // 則數快用完了（用到九成）：每天的訊息、睡前收尾上面提醒一句
+  function quotaWarn() {
+    const q = ctx.quota;
+    if (!q || !(q.limit > 0) || !(q.used >= q.limit * 0.9)) return '';
+    return `⚠️ 這個月 LINE 已經用了 ${q.used}／${q.limit} 則，快用完了（每天的訊息、提醒都算；機器人回你的不算）`;
+  }
+
+  // ---------- 睡前收尾 ----------
+  // 今天還沒做完的、逾期的；都做完了就不傳（empty）
+  let empty = false;
+  function eveningCard() {
+    const tasks = load('tasks');
+    const todays = expandTasks(tasks, today, today).filter((t) => !isDone(t)).sort(compareTasks);
+    const overdue = tasks.filter((t) => !isRepeating(t) && !isDone(t) && t.date && t.date < today).sort(compareTasks);
+    if (!todays.length && !overdue.length) {
+      empty = true;
+      say('🌙 今天的事都做完了 🎉');
+      return;
+    }
+    const movable = todays.filter((t) => !isRepeating(t)).length + overdue.length;
+    const sum = [todays.length ? `今天還有 ${todays.length} 件沒做完` : '今天的事都做完了', overdue.length ? `逾期 ${overdue.length} 件` : ''].filter(Boolean).join('，');
+    const warn = quotaWarn();
+    say('🌙 今天的收尾', sum);
+    for (const t of todays) say(`☐ ${taskTitle(t)}`);
+    if (overdue.length) say(`⚠️ 逾期 ${overdue.length} 項`);
+    if (warn) say('', warn);
+    setCard(fit((lim) => {
+      const body = [];
+      if (todays.length) {
+        body.push(tag(look, '今天還沒做完的', look.tapes[1], { first: true }));
+        for (const t of todays.slice(0, lim.tasks)) body.push(taskRow(look, taskTitle(t, lim.title), { action: doneAct(t), more: moreAct(t) }));
+        if (todays.length > lim.tasks) body.push(note(look, `還有 ${todays.length - lim.tasks} 項，到網站上看`));
+      }
+      if (overdue.length) {
+        body.push(tag(look, `逾期 ${overdue.length} 項`, softAccent, { first: !body.length }));
+        for (const t of overdue.slice(0, lim.overdue)) body.push(taskRow(look, taskTitle(t, lim.title), { action: doneAct(t), more: moreAct(t), sub: `原本是 ${dayLabel(t.date, today)}` }));
+        if (overdue.length > lim.overdue) body.push(note(look, `還有 ${overdue.length - lim.overdue} 項，傳「待辦」看全部`));
+      }
+      if (todays.some((t) => isRepeating(t))) body.push(note(look, '🔁 重複的任務不用移，明天會照常出現'));
+      if (warn) body.push(note(look, warn, { margin: 'xl', color: look.accentText }));
+      return bubble(look, {
+        head: header(look, '🌙 今天的收尾', sum),
+        body,
+        foot: [
+          movable ? button(look, '全部移到明天', postAction('全部移到明天', 'a=move&all=open&to=tomorrow', '沒做完的全部移到明天'), { primary: true }) : null,
+          button(look, '看明天', sayAction('看明天', '明天行程')),
+        ],
+      });
+    }), `🌙 今天的收尾：${sum}`);
+  }
+
+  // ---------- 卡片上的「⋯」：改日期、改時間、移到今天／明天、刪除 ----------
+  const findTask = (id) => load('tasks').find((x) => x.id === id);
+  const whenOf = (t) => (t.date ? `${dayLabel(t.date, today)}${t.time ? ` ${t.time}${t.duration ? `–${endTime(t)}` : ''}` : '（整天）'}` : '沒有日期（待辦）');
+  const smallCard = (label, title, rows, items, a) => setCard(withChoices(look, bubble(look, {
+    art: 'strip',
+    body: [tag(look, label, look.tapes[0], { first: true }), ftext(title, { size: 'md', weight: 'bold', color: look.ink, margin: 'md', wrap: true }), ...rows.map((r) => line(look, r))],
+  }), choiceRows(look, items)), a);
+  function taskGone(t) {
+    if (!t) {
+      say('找不到這個任務，可能已經在網站上刪掉了。');
+      return true;
+    }
+    if (isRepeating(t)) {
+      say(`🔁「${clip(t.title, 30)}」是重複的任務`, '　改日期、時間或刪除，請到計劃版上改。');
+      return true;
+    }
+    return false;
+  }
+  function actMenu(id, occ) {
+    const t = findTask(id);
+    if (!t) {
+      say('找不到這個任務，可能已經在網站上刪掉了。');
+      return;
+    }
+    const name = clip(t.title, 40);
+    if (isRepeating(t)) {
+      say(`🔁 ${name}`, '　重複的任務要改日期、時間或刪除，請到計劃版上改。');
+      if (occ && !(t.doneOn && t.doneOn[occ])) {
+        say(`　也可以先完成 ${dayLabel(occ, today)} 這一次。`);
+        smallCard('🔁 重複的任務', name, ['改日期、時間或刪除，請到計劃版上改。'], [{ label: `完成 ${fmtShort(occ)} 這次`, action: doneAct({ ...t, occ }) }], `🔁 ${name}：請到計劃版上改`);
+      }
+      return;
+    }
+    if (isDone(t)) {
+      say(`「${name}」已經完成了 👍`);
+      return;
+    }
+    const n20 = clip(t.title, 20);
+    const ref = `id=${encodeURIComponent(t.id)}`;
+    const tomorrow = addDays(today, 1);
+    say(`✏️ ${name}`, `　${whenOf(t)}`, '要改什麼？');
+    const items = [
+      { label: '📅 改日期', action: pickAction('📅 改日期', 'date', `a=edit&${ref}&f=date`, t.date || today) },
+      t.date ? { label: '⏰ 改時間', action: pickAction('⏰ 改時間', 'time', `a=edit&${ref}&f=time`, t.time || '09:00') } : null,
+      t.time ? { label: '改成整天', action: postAction('改成整天', `a=edit&${ref}&f=notime`, `「${n20}」改成整天`) } : null,
+      t.date !== today ? { label: '移到今天', action: postAction('移到今天', `a=move&${ref}&to=today`, `「${n20}」移到今天`) } : null,
+      t.date !== tomorrow ? { label: '移到明天', action: postAction('移到明天', `a=move&${ref}&to=tomorrow`, `「${n20}」移到明天`) } : null,
+      t.date ? { label: '不限日期', action: postAction('不限日期', `a=move&${ref}&to=none`, `「${n20}」不限日期`) } : null,
+      { label: '✓ 完成', action: doneAct(t) },
+      { label: '🗑 刪除', quiet: true, action: postAction('刪除', `a=del&${ref}`, `刪除「${n20}」`) },
+    ].filter(Boolean);
+    smallCard('✏️ 改任務', name, [whenOf(t)], items, `✏️ ${name}：要改什麼？`);
+  }
+  // 改了之後的卡片：可以復原、看那一天
+  function changedCard(icon, head, t, patch) {
+    const after = { ...t, ...patch };
+    say(`${icon} ${head}：${clip(t.title, 40)}`, `　${whenOf(after)}`);
+    const see = after.date ? button(look, `看 ${fmtShort(after.date)}`, sayAction(`看 ${fmtShort(after.date)}`, after.date === today ? '今天行程' : after.date === addDays(today, 1) ? '明天行程' : `${fmtShort(after.date)} 行程`)) : button(look, '看待辦', sayAction('看待辦', '待辦'));
+    setCard(bubble(look, {
+      art: 'strip',
+      body: [tag(look, `${icon} ${head}`, look.tapes[0], { first: true }), ftext(clip(t.title, 60), { size: 'md', weight: 'bold', color: look.ink, margin: 'md', wrap: true }), line(look, whenOf(after))],
+      foot: [button(look, '復原', sayAction('復原')), see],
+    }), `${icon} ${head}：${clip(t.title, 40)}（${whenOf(after)}）`);
+    quick = ['復原'];
+  }
+  const beforeOf = (t, patch) => Object.fromEntries(Object.keys(patch).map((k) => [k, t[k] === undefined ? '' : t[k]]));
+  function actEdit(id, field, pick) {
+    const t = findTask(id);
+    if (taskGone(t)) return;
+    let patch = null;
+    if (field === 'date') {
+      if (!pick || !/^\d{4}-\d{2}-\d{2}$/.test(pick.date || '')) {
+        say('沒有選到日期，再按一次「改日期」就好。');
+        return;
+      }
+      patch = { date: pick.date };
+    } else if (field === 'time') {
+      if (!pick || !/^\d{2}:\d{2}$/.test(pick.time || '')) {
+        say('沒有選到時間，再按一次「改時間」就好。');
+        return;
+      }
+      patch = { time: pick.time, date: t.date || today };
+    } else if (field === 'notime') patch = { time: '' };
+    else {
+      say('這個按鈕已經不能用了，再按一次「⋯」就好。');
+      return;
+    }
+    update('tasks', t.id, patch, beforeOf(t, patch));
+    remember(`改「${clip(t.title, 20)}」`);
+    changedCard('✏️', '改好了', t, patch);
+  }
+  function actMove(p) {
+    const to = p.to === 'today' ? today : p.to === 'tomorrow' ? addDays(today, 1) : p.to === 'none' ? '' : null;
+    if (to === null) {
+      say('這個按鈕已經不能用了，再按一次選單就好。');
+      return;
+    }
+    const where = p.to === 'today' ? '今天' : p.to === 'tomorrow' ? '明天' : '待辦（不限日期）';
+    const patchOf = () => (to ? { date: to } : { date: '', time: '' });
+    if (!p.all) {
+      const t = findTask(p.id);
+      if (taskGone(t)) return;
+      if (isDone(t)) {
+        say(`「${clip(t.title, 40)}」已經完成了 👍`);
+        return;
+      }
+      const patch = patchOf();
+      update('tasks', t.id, patch, beforeOf(t, patch));
+      remember(`「${clip(t.title, 20)}」移到${where}`);
+      changedCard('📅', `移到${where}`, t, patch);
+      return;
+    }
+    // 全部：逾期的（all=overdue），或今天沒做完的加逾期的（all=open，睡前收尾用）；重複的任務不移
+    const list = load('tasks').filter((t) => !isRepeating(t) && !isDone(t) && t.date && (p.all === 'open' ? t.date <= today : t.date < today) && t.date !== to);
+    if (!list.length) {
+      say('沒有要移的了 👍');
+      return;
+    }
+    for (const t of list) update('tasks', t.id, patchOf(), beforeOf(t, patchOf()));
+    remember(`${list.length} 件任務移到${where}`);
+    say(`📅 移好了：${list.length} 件移到${where}`, ...list.slice(0, 8).map((t) => `・${clip(t.title, 40)}`), ...(list.length > 8 ? [`　…還有 ${list.length - 8} 件`] : []));
+    const see = p.to === 'today' ? '今天行程' : '明天行程';
+    setCard(bubble(look, {
+      art: 'strip',
+      body: [
+        tag(look, `📅 移到${where}`, look.tapes[0], { first: true }),
+        ftext(`移好了：${list.length} 件`, { size: 'md', weight: 'bold', color: look.ink, margin: 'md' }),
+        ...list.slice(0, 8).map((t) => line(look, `・${clip(t.title, 40)}`)),
+        list.length > 8 ? note(look, `還有 ${list.length - 8} 件`) : null,
+      ].filter(Boolean),
+      foot: [button(look, '復原', sayAction('復原')), button(look, p.to === 'today' ? '看今天' : '看明天', sayAction(p.to === 'today' ? '看今天' : '看明天', see))],
+    }), `📅 ${list.length} 件任務移到${where}`);
+    quick = ['復原'];
+  }
+  function actDel(id, ok) {
+    const t = findTask(id);
+    if (taskGone(t)) return;
+    const name = clip(t.title, 40);
+    if (!ok) {
+      say(`🗑 要刪掉「${name}」嗎？`, '　刪掉之後，一小時內還可以按「復原」拿回來。');
+      const ref = `id=${encodeURIComponent(t.id)}`;
+      smallCard('🗑 刪除', `要刪掉「${name}」嗎？`, ['刪掉之後，一小時內還可以按「復原」拿回來。'], [
+        { label: '確定刪掉', action: postAction('確定刪掉', `a=del&${ref}&ok=1`, '確定刪掉') },
+        { label: '不要', quiet: true, action: postAction('不要', 'a=keep', '不要刪') },
+      ], `🗑 要刪掉「${name}」嗎？`);
+      return;
+    }
+    const { id: _id, occ: _occ, ...data } = t;
+    writes.push({ op: 'delete', col: 'tasks', id: t.id });
+    undo.push({ op: 'set', col: 'tasks', id: t.id, data: { ...data, updatedAt: now } });
+    remember(`刪除「${clip(t.title, 20)}」`);
+    say(`🗑 刪掉了：${name}`, '　一小時內可以按「復原」拿回來。');
+    quick = ['復原'];
   }
 
   // ---------- 說明 ----------
@@ -1776,6 +2020,7 @@ function makeBot(ctx) {
     route,
     act,
     morning: morningCard,
+    evening: eveningCard,
     reminder: reminderCard,
     help: showHelp,
     say,
@@ -1811,6 +2056,7 @@ function makeBot(ctx) {
         alt: card ? alt : auto ? auto.alt : '',
         writes,
         state,
+        ...(empty ? { empty: true } : {}),
       };
     },
   };

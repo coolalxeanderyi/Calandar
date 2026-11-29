@@ -1668,7 +1668,7 @@ body.is-tl-dragging, body.is-tl-dragging * { cursor: grabbing !important; -webki
 .line-menu-page figcaption { margin-top: 4px; text-align: center; font-size: calc(12.5px * var(--fs)); color: var(--ink-3); }
 .line-menu-preview { display: block; width: 100%; height: auto; border: 2px solid var(--line); border-radius: 14px; }
 /* 任務提醒 */
-.line-remind > .gs-toggle { margin: 8px 0 4px; font-weight: 600; }
+.line-remind > .gs-toggle, .line-evening > .gs-toggle { margin: 8px 0 4px; font-weight: 600; }
 /* 這個月傳了幾則 */
 .line-quota { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
 .line-quota-bar { flex: 0 0 120px; height: 8px; border-radius: 4px; background: var(--wash-2); overflow: hidden; }

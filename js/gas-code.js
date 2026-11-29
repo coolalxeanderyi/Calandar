@@ -5,7 +5,7 @@
 // 真的要改這裡的程式時，把 SCRIPT_VERSION 加一，設定裡會提醒使用者更新。
 import { BOT_SOURCE } from './linebot-bundle.js';
 
-export const SCRIPT_VERSION = 9;
+export const SCRIPT_VERSION = 10;
 
 // 第 4 版起有 LINE 機器人：它的大腦（js/linebot.js 打包好的）接在程式碼最後面
 // 第 5 版：LINE 的六格選單、一題一題問（日期、時間選擇器）
@@ -13,6 +13,7 @@ export const SCRIPT_VERSION = 9;
 // 第 7 版：兩頁選單（分頁切換）、卡片的主題橫幅、任務提醒、國定假日不放課表、這個月已經傳了幾則
 // 第 8 版：所有的回覆都是圖文卡片（一題一題問、說明、配對、出錯也是）
 // 第 9 版：預設的選項（支出／收入、今天／明天、選日期…）直接放在卡片上
+// 第 10 版：同時間的訊息合成一則、逾期一鍵移走、在 LINE 改日期／時間／刪除、再提醒多幾種時間、睡前收尾
 export function scriptCode(key) {
   const head = TEMPLATE.replace('__PLANNER_KEY__', key).replace('__VERSION__', String(SCRIPT_VERSION));
   return `${head}\n// ---------- LINE 機器人的大腦（自動產生，跟計劃版網站用同一套解析，不用看懂） ----------\nvar matchMedia = function () { return { matches: false, addEventListener: function () {}, removeEventListener: function () {} }; };\n${BOT_SOURCE}\n`;
@@ -30,7 +31,8 @@ const TEMPLATE = String.raw`/**
  *     下面有六格選單，按「新增行程」「記帳」會一題一題問你；回覆是圖文卡片，按「完成」就打勾
  *   - 每天的訊息（在計劃版打開）：每天在你設定的時間，把問候、天氣和今天的安排傳到你的 LINE
  *   - 任務提醒（在計劃版打開）：照每個任務的「提醒」設定，時間到了在 LINE 提醒你
- *     這兩個功能要每 5 分鐘看一次時間，所以會多問你一個「在你不在時執行」的權限
+ *   - 睡前收尾（在計劃版打開）：晚上把今天還沒做完的傳給你，可以一鍵移到明天
+ *     這幾個功能要每 5 分鐘看一次時間，所以會多問你一個「在你不在時執行」的權限；同時間要傳的會合成一則
  *
  * 它在你自己的 Google 帳號裡執行，只有知道下面那組密碼的計劃版能使用它。
  * 不要把這段程式、密碼和部署後的網址給別人。
@@ -99,6 +101,7 @@ function route_(req) {
   if (req.action === 'lineMorningTest') return lineMorningTest_(req);
   if (req.action === 'lineRemind') return lineRemind_(req);
   if (req.action === 'lineRemindRefresh') return lineRemindRefresh_();
+  if (req.action === 'lineEvening') return lineEvening_(req);
   return { ok: false, error: 'bad-action' };
 }
 
@@ -497,9 +500,6 @@ function lineSay_(replyToken, text, quick) {
 }
 
 // 主動傳訊息（每天的訊息）：同一則用同一個 retryKey，網路斷掉重送時 LINE 不會傳兩次
-function linePush_(msg, retryKey) {
-  return lineApi_('post', '/message/push', { to: prop_('lineUser'), messages: [msg] }, null, retryKey ? { 'X-Line-Retry-Key': retryKey } : null);
-}
 
 // 訊息下面的按鈕：一句話（按了就送出），或日期、時間選擇器（選好會回到這裡的 postback）
 function quickItem_(q) {
@@ -578,6 +578,7 @@ function lineStatus_() {
     menuKey: prop_('lineMenuKey'),
     morning: setup ? morningStatus_() : null,
     remind: setup ? remindStatus_() : null,
+    evening: setup ? eveningStatus_() : null,
     quota: setup && prop_('lineUser') ? lineQuota_() : null,
     site: prop_('siteUrl'),
   };
@@ -737,7 +738,7 @@ function lineMorning_(req) {
   var before = morningCfg_();
   var cfg = PlannerBot.morningConfig(req.morning || {});
   try {
-    morningTrigger_(cfg.on || remindCfg_().on);
+    morningTrigger_(cfg.on || remindCfg_().on || eveningCfg_().on);
   } catch (err) {
     return { ok: false, error: 'need-trigger-auth', message: message_(err) };
   }
@@ -761,43 +762,7 @@ function lineMorningTest_(req) {
 }
 
 // 鬧鐘每 5 分鐘叫一次：每天的訊息、任務提醒。還沒到時間就什麼都不做（很快就結束）
-function morningTick() {
-  try {
-    tickMorning_();
-  } catch (err) {
-    props_().setProperty('morningError', message_(err).slice(0, 300));
-  }
-  try {
-    tickRemind_();
-  } catch (err) {
-    props_().setProperty('remindError', message_(err).slice(0, 300));
-  }
-}
 
-function tickMorning_() {
-  var cfg = morningCfg_();
-  if (!cfg.on || !prop_('lineToken') || !prop_('lineUser')) return;
-  var t = morningNow_(cfg);
-  var due = PlannerBot.morningDue(cfg, t.day, t.hm, prop_('morningDay'));
-  if (!due) return;
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return; // 正在做別的事（例如同步日曆）：5 分鐘後再試
-  try {
-    if (prop_('morningDay') === t.day) return;
-    if (due === 'skip') {
-      props_().setProperty('morningDay', t.day);
-      return;
-    }
-    // 時間到的第一個小時內，讀不到計劃版的資料（網路不穩）就等 5 分鐘再試；再晚就先傳一則文字告訴你
-    var mins = function (hm) { return Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5)); };
-    var res = morningSend_(cfg, morningRetryKey_(t.day), { retryLater: mins(t.hm) - mins(cfg.time) < 60 });
-    if (res.retry) return;
-    // 送到了，或 LINE 說不行（額度用完、通行證失效）：今天都不再試；連線問題才 5 分鐘後再試
-    if (res.ok || res.code === 409 || (res.code >= 400 && res.code < 500)) props_().setProperty('morningDay', t.day);
-  } finally {
-    lock.releaseLock();
-  }
-}
 
 // 同一天的訊息用同一個 retry key（LINE 用它認出「這則已經送過了」）
 function morningRetryKey_(day) {
@@ -810,14 +775,12 @@ function morningRetryKey_(day) {
 
 // 整理今天的安排，傳到你的 LINE；回傳 LINE 的回應 { ok, code, message }
 // retryLater：讀不到計劃版的資料時先不傳，回傳 { retry: true }（登入過期例外，那要你去重新連接）
-function morningSend_(cfg, retryKey, opts) {
-  var t = morningNow_(cfg);
-  var out;
-  var problem = '';
+// 早上的卡片（還沒傳）：{ out, problem } 或 { retry: true }（讀不到資料、時間到的第一個小時內：等一下再試）
+function buildMorning_(cfg, t, opts) {
   try {
     var settings = fsGet_('meta/settings') || {};
     rememberLook_(settings);
-    out = PlannerBot.morning({
+    return { out: PlannerBot.morning({
       today: t.day,
       now: t.now.getTime(),
       settings: settings,
@@ -826,23 +789,31 @@ function morningSend_(cfg, retryKey, opts) {
       events: function (from, to) { return botEvents_(from, to, t.zone, settings); },
       weather: function (place) { return weatherRaw_(place); },
       holiday: function (day) { return holidayName_(day, t.zone); },
+      quota: lineQuotaSafe_(),
       site: prop_('siteUrl'),
       newId: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
-    }, cfg);
+    }, cfg) };
   } catch (err) {
-    problem = message_(err);
+    var problem = message_(err);
     if (opts && opts.retryLater && !/firebase-auth/.test(problem)) {
       props_().setProperty('morningError', ('讀不到計劃版的資料，等一下會再試：' + problem).slice(0, 300));
-      return { ok: false, code: 0, retry: true, message: problem };
+      return { retry: true };
     }
-    out = PlannerBot.textReply(lookCtx_(), /firebase-auth/.test(problem)
+    return { problem: problem, out: PlannerBot.textReply(lookCtx_(), /firebase-auth/.test(problem)
       ? '早安！今天的安排讀不到\n計劃版的登入過期了：請打開計劃版 → 設定 → LINE 機器人，按「重新連接」。'
-      : '早安！今天的安排讀不到\n' + problem.slice(0, 120), []);
+      : '早安！今天的安排讀不到\n' + problem.slice(0, 120), []) };
   }
-  var res = linePush_(lineMessage_(out), retryKey);
-  if (!res.ok && res.code === 400 && out.flex) {
+}
+
+// 設定頁按「現在傳一則試試看」：只傳每天的訊息
+function morningSend_(cfg, retryKey) {
+  var t = morningNow_(cfg);
+  var built = buildMorning_(cfg, t, {});
+  var res = linePushMany_([lineMessage_(built.out)], retryKey);
+  var problem = built.problem || '';
+  if (!res.ok && res.code === 400 && built.out.flex) {
     problem = '卡片沒送出去，改傳文字：' + res.message;
-    res = linePush_(lineMessage_(out, true), Utilities.getUuid());
+    res = linePushMany_([lineMessage_(built.out, true)], Utilities.getUuid());
   }
   CacheService.getScriptCache().remove('lineQuota');
   var p = props_();
@@ -854,6 +825,298 @@ function morningSend_(cfg, retryKey, opts) {
   }
   p.setProperty('morningError', (res.code === 429 ? '這個月 LINE 免費的訊息用完了' : 'LINE 沒有收下：' + res.message).slice(0, 300));
   return res;
+}
+
+// ---------- 每 5 分鐘看一次：每天的訊息、睡前收尾、任務提醒 ----------
+// 這一次要傳的都放在同一次傳送裡（LINE 一次傳送只算 1 則，最多放 5 張卡片）；
+// 有東西要傳的時候，15 分鐘內就要提醒的任務也一起傳，省則數
+var MERGE_AHEAD = 15 * 60 * 1000;
+
+function morningTick() {
+  if (!prop_('lineToken') || !prop_('lineUser')) return;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return; // 正在做別的事（例如同步日曆）：5 分鐘後再試
+  try {
+    tickAll_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function tickAll_() {
+  var now = Date.now();
+  var parts = [];
+  try {
+    var m = morningPart_();
+    if (m) parts.push(m);
+  } catch (err) {
+    props_().setProperty('morningError', message_(err).slice(0, 300));
+  }
+  try {
+    var e = eveningPart_();
+    if (e) parts.push(e);
+  } catch (err) {
+    props_().setProperty('eveningError', message_(err).slice(0, 300));
+  }
+  var rem = null;
+  try {
+    rem = remindCandidates_(now);
+  } catch (err) {
+    props_().setProperty('remindError', message_(err).slice(0, 300));
+  }
+  if (rem) {
+    // 時間到的提醒；已經有東西要傳的話，15 分鐘內的也一起
+    var pick = rem.due.concat(parts.length || rem.due.length ? rem.soon : []);
+    var ctx = null;
+    for (var i = 0; i < pick.length && parts.length < 5; i++) {
+      if (!ctx) ctx = remindCtx_(rem.zone, now);
+      var part = remindPart_(pick[i], ctx, rem);
+      if (part) parts.push(part);
+    }
+  }
+  if (parts.length) sendParts_(parts.slice(0, 5));
+  if (rem) rem.save();
+}
+
+// 一次傳出去；LINE 不收卡片的話全部改傳文字。每一部分自己記下結果（傳過了、出錯了）
+function sendParts_(parts) {
+  var key = uuidFor_('push|' + parts.map(function (p) { return p.key; }).join(','));
+  var res = linePushMany_(parts.map(function (p) { return lineMessage_(p.out); }), key);
+  var why = '';
+  if (!res.ok && res.code === 400) {
+    why = res.message;
+    res = linePushMany_(parts.map(function (p) { return lineMessage_(p.out, true); }), uuidFor_('push|' + key + '|text'));
+  }
+  CacheService.getScriptCache().remove('lineQuota');
+  parts.forEach(function (p) { p.done(res, why); });
+}
+
+function linePushMany_(msgs, retryKey) {
+  return lineApi_('post', '/message/push', { to: prop_('lineUser'), messages: msgs }, null, retryKey ? { 'X-Line-Retry-Key': retryKey } : null);
+}
+
+// 傳出去之後：送到了（或 LINE 說已經收過）、LINE 說不行（不用再試）、連不上（下次再試）
+function sendResult_(res) {
+  if (res.ok || res.code === 409) return 'ok';
+  if (res.code >= 400 && res.code < 500) return 'refused';
+  return 'later';
+}
+function sendProblem_(res) {
+  return res.code === 429 ? '這個月 LINE 免費的訊息用完了' : 'LINE 沒有收下：' + res.message;
+}
+
+// 每天的訊息：到了時間就做好卡片（今天傳過了、或過太久就不傳）
+function morningPart_() {
+  var cfg = morningCfg_();
+  if (!cfg.on) return null;
+  var t = morningNow_(cfg);
+  var due = PlannerBot.morningDue(cfg, t.day, t.hm, prop_('morningDay'));
+  if (!due) return null;
+  if (due === 'skip') {
+    props_().setProperty('morningDay', t.day);
+    return null;
+  }
+  // 時間到的第一個小時內，讀不到計劃版的資料（網路不穩）就等 5 分鐘再試；再晚就先傳一張卡片告訴你
+  var mins = function (hm) { return Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5)); };
+  var built = buildMorning_(cfg, t, { retryLater: mins(t.hm) - mins(cfg.time) < 60 });
+  if (built.retry) return null;
+  return {
+    key: 'morning|' + t.day,
+    out: built.out,
+    done: function (res, why) {
+      var p = props_();
+      var r = sendResult_(res);
+      if (r !== 'later') p.setProperty('morningDay', t.day);
+      if (r === 'ok') {
+        p.setProperty('morningAt', String(Date.now()));
+        var problem = why ? '卡片沒送出去，改傳文字：' + why : built.problem || '';
+        if (problem) p.setProperty('morningError', problem.slice(0, 300));
+        else p.deleteProperty('morningError');
+      } else p.setProperty('morningError', sendProblem_(res).slice(0, 300));
+    },
+  };
+}
+
+// ---------- 睡前收尾 ----------
+function eveningCfg_() {
+  return PlannerBot.eveningConfig(json_(prop_('evening')));
+}
+
+function eveningStatus_() {
+  var cfg = eveningCfg_();
+  cfg.day = prop_('eveningDay');
+  cfg.none = prop_('eveningNone'); // 那一天都做完了，所以沒有傳
+  cfg.lastAt = Number(prop_('eveningAt')) || 0;
+  cfg.lastError = prop_('eveningError');
+  cfg.trigger = cfg.on ? morningHasTrigger_() : false;
+  return cfg;
+}
+
+// 計劃版的設定頁：打開、關掉、改時間
+function lineEvening_(req) {
+  if (!prop_('lineToken')) return { ok: false, error: 'line-token' };
+  var before = eveningCfg_();
+  var cfg = PlannerBot.eveningConfig(req.evening || {});
+  if (req.zone) cfg.zone = PlannerBot.morningConfig({ zone: req.zone }).zone || cfg.zone;
+  try {
+    morningTrigger_(cfg.on || morningCfg_().on || remindCfg_().on);
+  } catch (err) {
+    return { ok: false, error: 'need-trigger-auth', message: message_(err) };
+  }
+  var p = props_();
+  p.setProperty('evening', JSON.stringify(cfg));
+  p.deleteProperty('eveningError');
+  // 剛打開、或改了時間，而今天的時間已經過了：從明天開始
+  var t = morningNow_(cfg);
+  if (cfg.on && (!before.on || before.time !== cfg.time) && t.hm >= cfg.time && prop_('eveningDay') !== t.day) p.setProperty('eveningDay', t.day);
+  return lineStatus_();
+}
+
+function eveningPart_() {
+  var cfg = eveningCfg_();
+  if (!cfg.on) return null;
+  var t = morningNow_(cfg);
+  var due = PlannerBot.morningDue(cfg, t.day, t.hm, prop_('eveningDay'));
+  if (!due) return null;
+  var p = props_();
+  if (due === 'skip') {
+    p.setProperty('eveningDay', t.day);
+    return null;
+  }
+  var out;
+  try {
+    var settings = fsGet_('meta/settings') || {};
+    rememberLook_(settings);
+    out = PlannerBot.evening({
+      today: t.day,
+      now: t.now.getTime(),
+      settings: settings,
+      state: {},
+      load: function (col) { return fsList_(col); },
+      quota: lineQuotaSafe_(),
+      site: prop_('siteUrl'),
+      newId: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
+    }, cfg);
+  } catch (err) {
+    // 讀不到資料：等一下再試（過了一個小時就算了，不另外傳訊息）
+    p.setProperty('eveningError', ('讀不到計劃版的資料：' + message_(err)).slice(0, 300));
+    var mins = function (hm) { return Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5)); };
+    if (mins(t.hm) - mins(cfg.time) >= 60) p.setProperty('eveningDay', t.day);
+    return null;
+  }
+  if (out.empty) {
+    // 今天的事都做完了：不傳（省則數）
+    p.setProperty('eveningDay', t.day);
+    p.setProperty('eveningNone', t.day);
+    p.deleteProperty('eveningError');
+    return null;
+  }
+  return {
+    key: 'evening|' + t.day,
+    out: out,
+    done: function (res, why) {
+      var r = sendResult_(res);
+      if (r !== 'later') p.setProperty('eveningDay', t.day);
+      if (r === 'ok') {
+        p.setProperty('eveningAt', String(Date.now()));
+        p.deleteProperty('eveningNone');
+        if (why) p.setProperty('eveningError', ('卡片沒送出去，改傳文字：' + why).slice(0, 300));
+        else p.deleteProperty('eveningError');
+      } else p.setProperty('eveningError', sendProblem_(res).slice(0, 300));
+    },
+  };
+}
+
+// ---------- 任務提醒：這一次要提醒的、15 分鐘內要提醒的 ----------
+function remindCandidates_(now) {
+  var cfg = remindCfg_();
+  if (!cfg.on) return null;
+  var zone = zoneOf_({ timeZone: cfg.zone });
+  var plan = remindPlan_(zone, now);
+  var sent = json_(prop_('remindSent'));
+  if (!Array.isArray(sent)) sent = [];
+  var snoozes = json_(prop_('remindSnooze'));
+  if (!Array.isArray(snoozes)) snoozes = [];
+  var due = [];
+  var soon = [];
+  plan.items.forEach(function (it) {
+    var k = it.id + '|' + it.occ + '|' + it.at;
+    // 提早 2 分鐘到晚 20 分鐘之間都算（每 5 分鐘看一次）；太久以前的就不補了
+    if (sent.indexOf(k) >= 0 || it.at <= now - 20 * 60 * 1000) return;
+    if (it.at <= now + 2 * 60 * 1000) due.push({ it: it, k: k });
+    else if (it.at <= now + MERGE_AHEAD) soon.push({ it: it, k: k });
+  });
+  snoozes.forEach(function (z) {
+    var k = 'z|' + z.id + '|' + z.occ + '|' + z.at;
+    if (z.at <= now + 60 * 1000) {
+      if (z.at > now - 30 * 60 * 1000) due.push({ it: z, k: k, snooze: true });
+    } else if (z.at <= now + 5 * 60 * 1000) soon.push({ it: z, k: k, snooze: true }); // 再提醒的最多只提早 5 分鐘
+  });
+  var rem = {
+    zone: zone, due: due, soon: soon, sent: sent, changed: false,
+    save: function () {
+      // 時間到了的再提醒（傳了、或太舊了）和已經一起傳掉的，從清單拿掉
+      var left = snoozes.filter(function (z) {
+        return z.at > now + 60 * 1000 && rem.sent.indexOf('z|' + z.id + '|' + z.occ + '|' + z.at) < 0;
+      });
+      if (left.length !== snoozes.length) props_().setProperty('remindSnooze', JSON.stringify(left));
+      if (rem.changed) props_().setProperty('remindSent', JSON.stringify(rem.sent.slice(-150)));
+    },
+  };
+  return rem;
+}
+
+function remindCtx_(zone, now) {
+  return { zone: zone, now: now, today: Utilities.formatDate(new Date(now), zone, 'yyyy-MM-dd'), settings: fsGet_('meta/settings') || {} };
+}
+
+// 一個提醒：再確認一次任務還在、還沒做完、時間沒改，才做卡片
+function remindPart_(c, ctx, rem) {
+  var it = c.it;
+  var fresh = fsGet_('tasks/' + it.id);
+  if (fresh) fresh.id = it.id;
+  var cur = fresh ? PlannerBot.remindItems([fresh], it.date, it.date).filter(function (x) { return x.occ === it.occ; })[0] : null;
+  // 網站上刪掉、做完、改了時間：這次不提醒（改了時間的，重讀之後會照新的時間提醒）
+  var still = c.snooze ? taskOpen_(fresh, it.occ) : !!cur && cur.time === it.time && localMs_(cur.at.date, cur.at.hm, ctx.zone) === it.at;
+  if (!still) {
+    rem.sent.push(c.k);
+    rem.changed = true;
+    if (!c.snooze) CacheService.getScriptCache().remove('remindPlan');
+    return null;
+  }
+  var item = { id: it.id, occ: it.occ, title: (fresh && fresh.title) || it.title, date: it.date, time: it.time, end: it.end };
+  item.startAt = item.time ? localMs_(item.date, item.time, ctx.zone) : 0;
+  var out = PlannerBot.reminder({
+    today: ctx.today, now: ctx.now, settings: ctx.settings, state: {}, site: prop_('siteUrl'),
+    load: function () { return []; },
+    newId: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
+  }, item);
+  return {
+    key: c.k,
+    out: out,
+    done: function (res, why) {
+      var r = sendResult_(res);
+      // 送到了、或 LINE 說不行（額度用完等等）：不再試；連線問題下次再試
+      if (r !== 'later') {
+        rem.sent.push(c.k);
+        rem.changed = true;
+      }
+      if (r === 'ok') {
+        props_().setProperty('remindAt', String(Date.now()));
+        if (why) props_().setProperty('remindError', ('卡片沒送出去，改傳文字：' + why).slice(0, 300));
+        else props_().deleteProperty('remindError');
+      } else props_().setProperty('remindError', sendProblem_(res).slice(0, 300));
+    },
+  };
+}
+
+// 這個月傳了幾則（拿不到就算了）
+function lineQuotaSafe_() {
+  try {
+    return lineQuota_();
+  } catch (err) {
+    return null;
+  }
 }
 
 // 天氣（Open-Meteo，免費、不用帳號）：拿原始資料，交給機器人整理成一句話
@@ -918,7 +1181,7 @@ function lineRemind_(req) {
   if (!prop_('lineToken')) return { ok: false, error: 'line-token' };
   var cfg = { on: !!(req.remind && req.remind.on === true), zone: PlannerBot.morningConfig({ zone: req.zone }).zone };
   try {
-    morningTrigger_(cfg.on || morningCfg_().on);
+    morningTrigger_(cfg.on || morningCfg_().on || eveningCfg_().on);
   } catch (err) {
     return { ok: false, error: 'need-trigger-auth', message: message_(err) };
   }
@@ -985,73 +1248,6 @@ function taskOpen_(t, occ) {
   return !!t && (occ ? !(t.doneOn && t.doneOn[occ]) : t.status !== 'done');
 }
 
-function tickRemind_() {
-  var cfg = remindCfg_();
-  if (!cfg.on || !prop_('lineToken') || !prop_('lineUser')) return;
-  var zone = zoneOf_({ timeZone: cfg.zone });
-  var now = Date.now();
-  var plan = remindPlan_(zone, now);
-  var sent = json_(prop_('remindSent'));
-  if (!Array.isArray(sent)) sent = [];
-  var snoozes = json_(prop_('remindSnooze'));
-  if (!Array.isArray(snoozes)) snoozes = [];
-  var due = [];
-  plan.items.forEach(function (it) {
-    var k = it.id + '|' + it.occ + '|' + it.at;
-    // 提早 2 分鐘到晚 20 分鐘之間都算（每 5 分鐘看一次）；太久以前的就不補了
-    if (it.at <= now + 2 * 60 * 1000 && it.at > now - 20 * 60 * 1000 && sent.indexOf(k) < 0) due.push({ it: it, k: k });
-  });
-  var later = [];
-  snoozes.forEach(function (z) {
-    if (z.at > now + 60 * 1000) later.push(z);
-    else if (z.at > now - 30 * 60 * 1000) due.push({ it: z, k: 'z|' + z.id + '|' + z.occ + '|' + z.at, snooze: true });
-  });
-  if (!due.length) {
-    if (later.length !== snoozes.length) props_().setProperty('remindSnooze', JSON.stringify(later));
-    return;
-  }
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return;
-  try {
-    var settings = fsGet_('meta/settings') || {};
-    var today = Utilities.formatDate(new Date(now), zone, 'yyyy-MM-dd');
-    due.slice(0, 5).forEach(function (d) {
-      var it = d.it;
-      var fresh = fsGet_('tasks/' + it.id);
-      if (fresh) fresh.id = it.id;
-      var cur = fresh ? PlannerBot.remindItems([fresh], it.date, it.date).filter(function (x) { return x.occ === it.occ; })[0] : null;
-      // 網站上刪掉、做完、改了時間：這次不提醒（改了時間的，重讀之後會照新的時間提醒）
-      var still = d.snooze ? taskOpen_(fresh, it.occ) : !!cur && cur.time === it.time && localMs_(cur.at.date, cur.at.hm, zone) === it.at;
-      if (!still) {
-        sent.push(d.k);
-        if (!d.snooze) CacheService.getScriptCache().remove('remindPlan');
-        return;
-      }
-      var item = { id: it.id, occ: it.occ, title: (fresh && fresh.title) || it.title, date: it.date, time: it.time, end: it.end };
-      item.startAt = item.time ? localMs_(item.date, item.time, zone) : 0;
-      var out = PlannerBot.reminder({
-        today: today, now: now, settings: settings, state: {}, site: prop_('siteUrl'),
-        load: function () { return []; },
-        newId: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
-      }, item);
-      var res = linePush_(lineMessage_(out), uuidFor_(d.k));
-      if (!res.ok && res.code === 400 && out.flex) res = linePush_(lineMessage_(out, true), uuidFor_(d.k + '|text'));
-      if (res.ok || res.code === 409) {
-        props_().setProperty('remindAt', String(Date.now()));
-        props_().deleteProperty('remindError');
-      } else {
-        props_().setProperty('remindError', (res.code === 429 ? '這個月 LINE 免費的訊息用完了' : 'LINE 沒有收下提醒：' + res.message).slice(0, 300));
-      }
-      // 送到了、或 LINE 說不行（額度用完等等）：不再試；連線問題下次再試
-      if (res.ok || (res.code >= 400 && res.code < 500)) sent.push(d.k);
-    });
-    props_().setProperty('remindSent', JSON.stringify(sent.slice(-150)));
-    props_().setProperty('remindSnooze', JSON.stringify(later));
-    CacheService.getScriptCache().remove('lineQuota');
-  } finally {
-    lock.releaseLock();
-  }
-}
 
 // 提醒卡片上按「10 分鐘後再提醒」（回覆不算額度；到時候再傳的那一則會算）
 function remindSnooze_(act) {
@@ -1064,14 +1260,27 @@ function remindSnooze_(act) {
   if (!t) return '找不到這個任務，可能已經在網站上刪掉了。';
   var occ = /^\d{4}-\d{2}-\d{2}$/.test(p.occ || '') ? p.occ : '';
   if (!taskOpen_(t, occ)) return '「' + String(t.title || '').slice(0, 30) + '」已經完成了 👍';
-  var minutes = Math.min(Math.max(Number(p.m) || 10, 5), 60);
+  var at;
+  var label;
+  if (p.m === 'tomorrow') {
+    // 明天早上：有每天的訊息就跟它同一個時間（會一起傳，只算 1 則），沒有就早上 8 點
+    var zone = zoneOf_({ timeZone: remindCfg_().zone });
+    var mc = morningCfg_();
+    var hm = mc.on ? mc.time : '08:00';
+    at = localMs_(PlannerBot.addDays(Utilities.formatDate(new Date(), zone, 'yyyy-MM-dd'), 1), hm, zone);
+    label = '明天早上 ' + hm.replace(/^0/, '') + ' ';
+  } else {
+    var minutes = Math.min(Math.max(Number(p.m) || 10, 5), 120);
+    at = Date.now() + minutes * 60 * 1000;
+    label = minutes % 60 === 0 ? minutes / 60 + ' 小時後' : minutes + ' 分鐘後';
+  }
   var list = json_(prop_('remindSnooze'));
   if (!Array.isArray(list)) list = [];
   list = list.filter(function (z) { return !(z.id === p.id && z.occ === occ); });
-  list.push({ id: p.id, occ: occ, title: String(t.title || '').slice(0, 60), date: occ || String(t.date || ''), time: String(t.time || ''), end: '', at: Date.now() + minutes * 60 * 1000 });
+  list.push({ id: p.id, occ: occ, title: String(t.title || '').slice(0, 60), date: occ || String(t.date || ''), time: String(t.time || ''), end: '', at: at });
   props_().setProperty('remindSnooze', JSON.stringify(list.slice(-20)));
-  if (!remindCfg_().on) return '任務提醒沒有打開，所以不會再提醒。到計劃版的「設定 → LINE 機器人」打開「任務提醒」就可以。';
-  return '好，' + minutes + ' 分鐘後再提醒你「' + String(t.title || '').slice(0, 30) + '」⏰';
+  if (!remindCfg_().on) return '任務提醒沒有打開，所以不會再提醒\n到計劃版的「設定 → LINE 機器人」打開「任務提醒」就可以。';
+  return '好，' + label + '再提醒你「' + String(t.title || '').slice(0, 30) + '」⏰';
 }
 
 function linePair_() {
@@ -1095,6 +1304,7 @@ function lineReset_() {
   }
   ['lineToken', 'lineBot', 'lineKey', 'lineUser', 'lineUserName', 'linePair', 'lineState', 'lineError', 'lineLastAt', 'lineMenu', 'lineMenu2', 'lineMenuAt', 'lineMenuKey',
     'morning', 'morningDay', 'morningAt', 'morningError', 'morningRetry', 'remind', 'remindAt', 'remindError', 'remindSent', 'remindSnooze', 'siteUrl', 'lineLook',
+    'evening', 'eveningDay', 'eveningAt', 'eveningError', 'eveningNone',
     'fbProject', 'fbApiKey', 'fbUid', 'fbRefresh'].forEach(function (k) {
     p.deleteProperty(k);
   });
@@ -1136,9 +1346,9 @@ function lineEvent_(ev) {
   // 按了日期、時間選擇器，或卡片上的按鈕（完成、買好了）：LINE 送來的是 postback
   //   選擇器：選好的日期、時間在 params 裡；卡片的按鈕：要做什麼寫在 data 裡（a=done&id=…）
   var pb = ev.type === 'postback' && ev.postback ? ev.postback : null;
-  var pick = pb && pb.params && (pb.params.date || pb.params.time || pb.params.datetime) ? pb.params : null;
-  var act = pb && !pick && /^a=/.test(String(pb.data || '')) ? String(pb.data) : '';
-  if (pb && !pick && !act) pick = {}; // 不認得的 postback：當作過期的選擇器
+  var params = pb && pb.params && (pb.params.date || pb.params.time || pb.params.datetime) ? pb.params : null;
+  var act = pb && /^a=/.test(String(pb.data || '')) ? String(pb.data) : ''; // 卡片上的按鈕（改日期、改時間會帶著選好的日期時間）
+  var pick = pb && !act ? params || {} : null; // 一題一題問的選擇器；不認得的 postback：當作過期的選擇器
   if (!pb && (ev.type !== 'message' || !ev.message)) return;
   var text = !pb && ev.message.type === 'text' ? String(ev.message.text || '') : '';
   if (owner !== user) {
@@ -1163,7 +1373,7 @@ function lineEvent_(ev) {
   }
   var out;
   try {
-    out = botHandle_(act ? { act: act } : pick ? { pick: pick, data: String((pb && pb.data) || '') } : text);
+    out = botHandle_(act ? { act: act, pick: params } : pick ? { pick: pick, data: String((pb && pb.data) || '') } : text);
     props_().deleteProperty('lineError');
   } catch (err) {
     var msg = message_(err);

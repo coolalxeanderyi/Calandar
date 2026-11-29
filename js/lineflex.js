@@ -275,11 +275,18 @@ export function helpRow(look, emoji, main, sub = '') {
 
 // ---------- 一列一列的內容 ----------
 // 任務：左邊是名稱，右邊是「完成」（做完的劃掉）
-export function taskRow(look, title, { done = false, action = null, chipLabel = '完成', sub = '' } = {}) {
+// more：「⋯」按鈕（改日期、改時間、刪除）
+export function taskRow(look, title, { done = false, action = null, chipLabel = '完成', sub = '', more = null } = {}) {
   const name = text(title, { size: 'sm', color: done ? look.ink3 : look.ink, wrap: true, maxLines: 3, ...(done ? { decoration: 'line-through' } : {}) });
   const left = sub ? box('vertical', [name, text(sub, { size: 'xs', color: look.ink3, margin: 'xs' })], { flex: 1 }) : { ...name, flex: 1 };
   const right = done ? text('✓', { flex: 0, size: 'sm', weight: 'bold', color: look.accentText }) : action ? chip(look, chipLabel, action) : null;
-  return box('horizontal', [left, right], { spacing: 'md', margin: 'md', alignItems: 'center' });
+  const dots = more && !done ? moreChip(look, more) : null;
+  return box('horizontal', [left, dots, right], { spacing: 'sm', margin: 'md', alignItems: 'center' });
+}
+export function moreChip(look, action) {
+  return box('vertical', [text('⋯', { size: 'xs', weight: 'bold', color: look.accentText, align: 'center' })], {
+    flex: 0, backgroundColor: look.wash, borderColor: look.line, borderWidth: '1px', cornerRadius: '14px', paddingAll: '4px', paddingStart: '10px', paddingEnd: '10px', action,
+  });
 }
 
 // 課：左邊一條課的顏色，底色是很淡的同一個顏色

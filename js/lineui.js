@@ -5,7 +5,7 @@ import { esc, addDays } from './utils.js';
 import { icon, toast, confirmDialog } from './ui.js';
 import { store } from './store.js';
 import { bridgeOn, bridgeCall, externalState, onExternalChange, eventsBetween } from './gsync.js';
-import { HELP, MORNING_SHOW, morningConfig, morning } from './linebot.js';
+import { HELP, MORNING_SHOW, morningConfig, morning, eveningConfig, evening } from './linebot.js';
 import { lookKey } from './lineflex.js';
 import { flexHtml } from './flexview.js';
 import { weatherFor } from './weather.js';
@@ -19,6 +19,7 @@ export const MORNING_VERSION = 6; // 圖文卡片、每天的訊息
 export const REMIND_VERSION = 7; // 兩頁的選單、卡片的主題橫幅、任務提醒、國定假日
 export const ALLCARD_VERSION = 8; // 所有的回覆都是圖文卡片
 export const CHOICE_VERSION = 9; // 預設的選項放在卡片上
+export const TIDY_VERSION = 10; // 同時間的訊息合成一則、逾期一鍵移走、在 LINE 改任務、再提醒多幾種、睡前收尾
 const POLL = 4000; // 等配對的時候，多久問一次 Apps Script
 
 const ui = { status: null, loading: false, error: '', busy: false, msg: '', msgTone: '', token: '', mo: null, moDirty: false };
@@ -63,6 +64,10 @@ const oldForMenu = () => {
 const oldForRemind = () => {
   const v = externalState().version;
   return !!v && v < REMIND_VERSION;
+};
+const oldForEvening = () => {
+  const v = externalState().version;
+  return !!v && v < TIDY_VERSION;
 };
 const oldForMorning = () => {
   const v = externalState().version;
@@ -156,6 +161,7 @@ function connected(st) {
     ${menuBlock(st)}
     ${morningBlock(st)}
     ${remindBlock(st)}
+    ${eveningBlock(st)}
     ${msgLine()}
     <details class="line-help"><summary>可以傳什麼給它？</summary><pre class="line-help-text">${esc(HELP)}</pre></details>
     <div class="btn-row">
@@ -306,6 +312,60 @@ function moPreview(m, st) {
   </div>`;
 }
 
+// ---------- 睡前收尾 ----------
+function eveningStatus(saved) {
+  if (!saved || !saved.on) return '<p class="hint">還沒打開。</p>';
+  const out = [];
+  if (saved.trigger === null) out.push('<p class="gs-warn" role="status">還沒允許「在你不在時執行」，所以不會傳：打開 Apps Script，在上方選 test、按「執行」，允許權限之後，再回來把睡前收尾關掉再打開。</p>');
+  else if (saved.trigger === false) out.push('<p class="gs-warn" role="status">睡前收尾停下來了（Apps Script 裡的觸發條件不見了）：把它關掉再打開就會重新開始。</p>');
+  const zone = saved.zone || plannerZone(store.state.settings);
+  const now = zoneNow(zone);
+  if (now && saved.trigger !== null) {
+    if (saved.none && saved.none === now.day) out.push('<p class="hint">今天的事都做完了，所以今天沒有傳 🎉</p>');
+    const tomorrow = saved.day === now.day || now.hm >= saved.time;
+    out.push(`<p class="hint">下一則：${tomorrow ? '明天' : '今天'} ${esc(saved.time.replace(/^0/, ''))}（${esc(zoneCity(zone))}時間）${saved.lastAt ? `，上次傳送：${esc(when(saved.lastAt))}` : ''}</p>`);
+  }
+  if (saved.lastError) out.push(`<p class="gs-warn" role="status">最近一次的問題：${esc(saved.lastError)}</p>`);
+  return out.join('');
+}
+
+// 睡前收尾的預覽：用網站上現在的資料（只在這裡看，不會傳出去）
+function evPreview(cfg, st) {
+  const s = store.state.settings;
+  const now = zoneNow(plannerZone(s));
+  if (!now) return '';
+  let out;
+  try {
+    out = evening({ today: now.day, now: Date.now(), settings: s, state: {}, site: siteUrl(), load: (col) => store.state[col] || [], newId: () => 'preview' }, { ...cfg, on: true });
+  } catch {
+    return '';
+  }
+  const card = out.empty ? '<div class="fx-bubble fx-plain">今天的事都做完了 🎉 到時候不會傳（不會浪費則數）。</div>' : out.flex ? flexHtml(out.flex) : `<div class="fx-bubble fx-plain">${esc(out.reply || '')}</div>`;
+  return `<div class="line-preview">
+    <p class="line-preview-label">預覽：照現在的資料，${esc(cfg.time.replace(/^0/, ''))} 會收到的樣子</p>
+    <div class="line-chat" data-line-ev-preview>
+      <span class="line-chat-pic" aria-hidden="true">${mascot('smile', { size: 30 })}</span>
+      <div class="line-chat-col"><span class="line-chat-name">${esc(st.bot?.name || '外接大腦')}</span>${card}</div>
+    </div>
+  </div>`;
+}
+
+function eveningBlock(st) {
+  if (oldForEvening()) {
+    return `<div class="line-menu line-evening"><h4 class="line-menu-title">睡前收尾</h4>
+      <p class="gs-warn" role="status">要用睡前收尾，先把 Apps Script 換成第 ${TIDY_VERSION} 版：照上面「Google 日曆」裡「更新 Apps Script」的步驟換成新的程式碼。</p></div>`;
+  }
+  const cfg = eveningConfig(st.evening || {});
+  return `<div class="line-menu line-evening">
+    <h4 class="line-menu-title">睡前收尾</h4>
+    <label class="gs-toggle"><input type="checkbox" data-ev-on${cfg.on ? ' checked' : ''}${ui.busy ? ' disabled' : ''}><span>每天晚上把今天還沒做完的傳給我</span></label>
+    <div class="field line-mo-time"><label for="line-ev-time">幾點傳</label><input type="time" id="line-ev-time" data-ev-time value="${esc(cfg.time)}" required${ui.busy ? ' disabled' : ''}></div>
+    <p class="hint">卡片上可以一個一個完成、改日期，或按「全部移到明天」。今天的事都做完了就不傳，不會浪費則數。時間跟每天的訊息一樣，照計劃版的時區（現在是${esc(zoneCity(plannerZone(store.state.settings)))}時間）。</p>
+    ${eveningStatus(st.evening)}
+    ${evPreview(cfg, st)}
+  </div>`;
+}
+
 // ---------- 任務提醒 ----------
 function remindBlock(st) {
   if (oldForRemind()) {
@@ -440,6 +500,31 @@ export function bindLine(form, env) {
         }
         markLine(ui.status);
         ui.msg = on ? '任務提醒打開了：任務的時間快到時，會在 LINE 提醒你。' : '已經關掉任務提醒。';
+        ui.msgTone = '';
+      });
+      return;
+    }
+    if (t.matches('[data-ev-on], [data-ev-time]')) {
+      // 睡前收尾：一改就存
+      const cur = eveningConfig(ui.status?.evening || {});
+      const next = {
+        on: t.matches('[data-ev-on]') ? t.checked : cur.on,
+        time: t.matches('[data-ev-time]') && /^\d\d:\d\d$/.test(t.value) ? t.value : cur.time,
+      };
+      if (ui.busy) {
+        if (t.matches('[data-ev-on]')) t.checked = cur.on;
+        return;
+      }
+      const box = sec.querySelector('[data-line-body]');
+      if (box) box.dataset.html = ''; // 沒存成功的話，畫面要回到原本的樣子
+      await run(t, async () => {
+        try {
+          ui.status = await bridgeCall('lineEvening', { evening: next, zone: plannerZone(store.state.settings), site: siteUrl() }, { timeout: 30_000 });
+        } catch (err) {
+          if (err?.code === 'need-trigger-auth') throw new Error('Apps Script 還要一個權限才能每天晚上傳：打開 Apps Script，在上方選 test、按「執行」，允許「在你不在時執行」，再回來打開一次。');
+          throw err;
+        }
+        ui.msg = next.on ? `睡前收尾打開了：每天 ${next.time.replace(/^0/, '')} 會把今天還沒做完的傳給你。` : '已經關掉睡前收尾。';
         ui.msgTone = '';
       });
       return;
@@ -656,6 +741,9 @@ async function syncLine() {
       const zone = plannerZone(s);
       if (st.morning?.on && st.morning.zone !== zone) {
         st = await bridgeCall('lineMorning', { morning: { ...morningConfig(st.morning), zone }, site: siteUrl() }, { timeout: 30_000 });
+      }
+      if (st.evening?.on && st.evening.zone !== zone) {
+        st = await bridgeCall('lineEvening', { evening: eveningConfig(st.evening), zone, site: siteUrl() }, { timeout: 30_000 });
       }
       if (st.remind?.on && st.remind.zone !== zone) {
         st = await bridgeCall('lineRemind', { remind: { on: true }, zone, site: siteUrl() }, { timeout: 30_000 });
