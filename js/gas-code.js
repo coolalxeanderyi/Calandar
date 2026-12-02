@@ -5,7 +5,7 @@
 // 真的要改這裡的程式時，把 SCRIPT_VERSION 加一，設定裡會提醒使用者更新。
 import { BOT_SOURCE } from './linebot-bundle.js';
 
-export const SCRIPT_VERSION = 11;
+export const SCRIPT_VERSION = 12;
 
 // 第 4 版起有 LINE 機器人：它的大腦（js/linebot.js 打包好的）接在程式碼最後面
 // 第 5 版：LINE 的六格選單、一題一題問（日期、時間選擇器）
@@ -15,6 +15,7 @@ export const SCRIPT_VERSION = 11;
 // 第 9 版：預設的選項（支出／收入、今天／明天、選日期…）直接放在卡片上
 // 第 10 版：同時間的訊息合成一則、逾期一鍵移走、在 LINE 改日期／時間／刪除、再提醒多幾種時間、睡前收尾
 // 第 11 版：則數快不夠時自動省著用（先留給每天的訊息）、一週最後一天的睡前收尾附上下週一覽
+// 第 12 版：Claude 的連接器（在 Claude 的聊天、語音模式、CarPlay 裡問你的計劃版，也能幫你新增、修改）
 export function scriptCode(key) {
   const head = TEMPLATE.replace('__PLANNER_KEY__', key).replace('__VERSION__', String(SCRIPT_VERSION));
   return `${head}\n// ---------- LINE 機器人的大腦（自動產生，跟計劃版網站用同一套解析，不用看懂） ----------\nvar matchMedia = function () { return { matches: false, addEventListener: function () {}, removeEventListener: function () {} }; };\n${BOT_SOURCE}\n`;
@@ -35,6 +36,8 @@ const TEMPLATE = String.raw`/**
  *   - 睡前收尾（在計劃版打開）：晚上把今天還沒做完的傳給你，可以一鍵移到明天；星期日晚上附上下週一覽
  *     這幾個功能要每 5 分鐘看一次時間，所以會多問你一個「在你不在時執行」的權限；同時間要傳的會合成一則，
  *     LINE 每月免費的則數快不夠時會自動省著用：先留給每天的訊息，睡前收尾先停，不急的提醒不另外傳
+ *   - Claude 的連接器（在計劃版打開）：在 Claude 的聊天、語音模式（iPhone 也能在 CarPlay 用）裡問你的行程、
+ *     記帳、購物清單，也能請它新增任務、記帳；網址有另一組密碼，只有加了這個連接器的 Claude 用得到
  *
  * 它在你自己的 Google 帳號裡執行，只有知道下面那組密碼的計劃版能使用它。
  * 不要把這段程式、密碼和部署後的網址給別人。
@@ -56,10 +59,13 @@ function test() {
 }
 
 function doGet(e) {
+  if (e && e.parameter && e.parameter.mcp) return mcpGet_(e);
   return reply_(e && e.parameter ? e.parameter : {});
 }
 
 function doPost(e) {
+  // Claude 的連接器（網址後面有 ?mcp=密碼）
+  if (e && e.parameter && e.parameter.mcp) return mcp_(e);
   // LINE 傳來的訊息（網址後面有 ?line=密碼）
   if (e && e.parameter && e.parameter.line) return lineWebhook_(e);
   var req = {};
@@ -94,6 +100,14 @@ function route_(req) {
   if (req.action === 'sync') return sync_(req);
   if (req.action === 'backup') return backup_(req);
   if (req.action === 'lineSetup') return lineSetup_(req);
+  if (req.action === 'mcpSetup') return mcpSetup_(req);
+  if (req.action === 'mcpStatus') return mcpStatus_();
+  if (req.action === 'mcpOff') return mcpOff_();
+  if (req.action === 'assistStatus') return { ok: true, mcp: mcpStatus_(), ai: aiStatus_() };
+  if (req.action === 'aiSetup') return aiSetup_(req);
+  if (req.action === 'aiStatus') return aiStatus_();
+  if (req.action === 'aiOff') return aiOff_();
+  if (req.action === 'aiAsk') return aiAsk_(req);
   if (req.action === 'lineStatus') return lineStatus_();
   if (req.action === 'linePair') return linePair_();
   if (req.action === 'lineReset') return lineReset_();
@@ -481,11 +495,13 @@ function lineMessage_(out, asText) {
 
 function lineReply_(replyToken, out) {
   if (!replyToken) return;
-  var res = lineApi_('post', '/message/reply', { replyToken: replyToken, messages: [lineMessage_(out)] });
-  if (!res.ok && out.flex && res.code === 400) {
+  // out.extra：同一次回覆再多幾則（例如 AI 小幫手要刪東西時的確認卡片）
+  var all = [out].concat(out.extra || []).slice(0, 5);
+  var res = lineApi_('post', '/message/reply', { replyToken: replyToken, messages: all.map(function (o) { return lineMessage_(o); }) });
+  if (!res.ok && all.some(function (o) { return !!o.flex; }) && res.code === 400) {
     // 卡片有地方 LINE 不收：改傳純文字，並記下原因（設定頁看得到）
     props_().setProperty('lineError', ('卡片沒送出去，改傳文字：' + res.message).slice(0, 300));
-    lineApi_('post', '/message/reply', { replyToken: replyToken, messages: [lineMessage_(out, true)] });
+    lineApi_('post', '/message/reply', { replyToken: replyToken, messages: all.map(function (o) { return lineMessage_(o, true); }) });
   }
 }
 
@@ -538,17 +554,11 @@ function lineSetup_(req) {
   if (!token) return { ok: false, error: 'line-token' };
   var info = lineApi_('get', '/info', null, token);
   if (!info.ok) return { ok: false, error: 'line-token', message: info.message };
-  var fb = req.firebase || {};
-  if (!fb.projectId || !fb.apiKey || !fb.uid || !fb.refreshToken) return { ok: false, error: 'line-firebase', message: 'missing' };
+  if (!fbRemember_(req.firebase)) return { ok: false, error: 'line-firebase', message: 'missing' };
   p.setProperties({
     lineToken: token,
     lineBot: JSON.stringify({ name: info.body.displayName || '', basicId: info.body.basicId || '', picture: info.body.pictureUrl || '' }),
-    fbProject: String(fb.projectId),
-    fbApiKey: String(fb.apiKey),
-    fbUid: String(fb.uid),
-    fbRefresh: String(fb.refreshToken),
   });
-  CacheService.getScriptCache().remove('fbIdToken');
   try {
     fsGet_('meta/settings');
   } catch (err) {
@@ -1362,12 +1372,33 @@ function lineReset_() {
   }
   ['lineToken', 'lineBot', 'lineKey', 'lineUser', 'lineUserName', 'linePair', 'lineState', 'lineError', 'lineLastAt', 'lineMenu', 'lineMenu2', 'lineMenuAt', 'lineMenuKey',
     'morning', 'morningDay', 'morningAt', 'morningError', 'morningRetry', 'remind', 'remindAt', 'remindError', 'remindSent', 'remindSnooze', 'siteUrl', 'lineLook',
-    'evening', 'eveningDay', 'eveningAt', 'eveningError', 'eveningNone', 'eveningSaved', 'quotaSaved', 'remindSavedAt',
-    'fbProject', 'fbApiKey', 'fbUid', 'fbRefresh'].forEach(function (k) {
+    'evening', 'eveningDay', 'eveningAt', 'eveningError', 'eveningNone', 'eveningSaved', 'quotaSaved', 'remindSavedAt'].forEach(function (k) {
+    p.deleteProperty(k);
+  });
+  // Claude 的連接器、LINE 小幫手還開著的話，讀寫計劃版的登入要留著
+  if (!fbNeeded_()) fbForget_();
+  return { ok: true };
+}
+
+// 還有誰要讀寫計劃版：LINE 機器人、Claude 的連接器、AI 小幫手（計劃版的「問問看」）
+function fbNeeded_() {
+  return !!(prop_('lineToken') || prop_('mcpKey') || prop_('aiAccount'));
+}
+
+function fbForget_() {
+  var p = props_();
+  ['fbProject', 'fbApiKey', 'fbUid', 'fbRefresh'].forEach(function (k) {
     p.deleteProperty(k);
   });
   CacheService.getScriptCache().remove('fbIdToken');
-  return { ok: true };
+}
+
+// 計劃版交過來的 Firebase 登入（LINE 機器人和 Claude 的連接器共用）
+function fbRemember_(fb) {
+  if (!fb || !fb.projectId || !fb.apiKey || !fb.uid || !fb.refreshToken) return false;
+  props_().setProperties({ fbProject: String(fb.projectId), fbApiKey: String(fb.apiKey), fbUid: String(fb.uid), fbRefresh: String(fb.refreshToken) });
+  CacheService.getScriptCache().remove('fbIdToken');
+  return true;
 }
 
 function lineWebhook_(e) {
@@ -1432,6 +1463,7 @@ function lineEvent_(ev) {
   var out;
   try {
     out = botHandle_(act ? { act: act, pick: params } : pick ? { pick: pick, data: String((pb && pb.data) || '') } : text);
+    if (out.ai) out = aiLine_(out.ai); // 看不懂的句子：問 AI 小幫手
     props_().deleteProperty('lineError');
   } catch (err) {
     var msg = message_(err);
@@ -1500,6 +1532,7 @@ function botHandle_(input) {
     events: function (from, to) { return botEvents_(from, to, zone, settings); },
     site: prop_('siteUrl'),
     newId: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
+    ai: !!aiCfg_(), // 有打開 AI 小幫手：看不懂的句子交給 AI（out.ai）
   });
   if (out.writes && out.writes.length) {
     fsCommit_(out.writes);
@@ -1536,6 +1569,395 @@ function botEvents_(from, to, zone, settings) {
       title: e.title,
     };
   }).sort(function (a, b) { return (a.date + a.time) < (b.date + b.time) ? -1 : 1; });
+}
+
+// ---------- LINE 的 AI 小幫手：Cloudflare 每天免費的 AI（Workers AI） ----------
+// 在計劃版「設定 → AI 助理」貼上 Cloudflare 的帳號 ID 和通行證（只存在這裡）。
+// LINE 收到機器人看不懂的句子（問句、請它幫忙…），就問 AI；AI 用跟 Claude 連接器同一套工具查、改你的計劃版。
+var AI_MODELS = ['@cf/zai-org/glm-4.7-flash', '@cf/google/gemma-4-26b-a4b-it']; // 第一個不能用（下架、要付費）就換第二個
+var AI_TIME = 25000; // 最多想 25 秒（LINE 的回覆要在一分鐘內）
+var AI_ROUNDS = 4; // 最多來回幾次（查了再改、改了再查）
+
+function aiCfg_() {
+  var account = prop_('aiAccount');
+  var token = prop_('aiToken');
+  return account && token ? { account: account, token: token, model: prop_('aiModel') || AI_MODELS[0] } : null;
+}
+
+function aiSetup_(req) {
+  // 換權杖的時候，沒填的就沿用原本的
+  var account = String(req.account || '').trim().toLowerCase() || prop_('aiAccount');
+  var token = String(req.token || '').trim() || prop_('aiToken');
+  if (!/^[0-9a-f]{32}$/i.test(account)) return { ok: false, error: 'ai-account' };
+  if (!/^[\w-]{20,200}$/.test(token)) return { ok: false, error: 'ai-token' };
+  // AI 要讀寫計劃版：計劃版交過來的登入（LINE 機器人已經設定好的話，本來就有）
+  if (!fbRemember_(req.firebase) && !prop_('fbRefresh')) return { ok: false, error: 'ai-firebase', message: 'missing' };
+  var cfg = { account: account, token: token, model: AI_MODELS[0] };
+  var test = aiChat_(cfg, [{ role: 'user', content: '請只回一個字：好' }], null, 30);
+  if (!test.ok && test.kind === 'model') {
+    cfg.model = AI_MODELS[1];
+    test = aiChat_(cfg, [{ role: 'user', content: '請只回一個字：好' }], null, 30);
+  }
+  if (!test.ok) return { ok: false, error: test.kind === 'auth' ? 'ai-token' : test.kind === 'account' ? 'ai-account' : test.kind === 'quota' ? 'ai-quota' : 'ai-failed', message: test.message };
+  props_().setProperties({ aiAccount: account, aiToken: token, aiModel: cfg.model });
+  props_().deleteProperty('aiError');
+  return aiStatus_();
+}
+
+function aiStatus_() {
+  var cfg = aiCfg_();
+  var calls = json_(prop_('aiCalls'));
+  return {
+    ok: true,
+    on: !!cfg,
+    model: cfg ? cfg.model : '',
+    account: cfg ? cfg.account.slice(0, 4) + '…' + cfg.account.slice(-4) : '',
+    callsToday: calls.day === Utilities.formatDate(new Date(), 'UTC', 'yyyy-MM-dd') ? Number(calls.n) || 0 : 0,
+    lastAt: Number(prop_('aiLastAt')) || 0,
+    lastError: prop_('aiError'),
+  };
+}
+
+function aiOff_() {
+  ['aiAccount', 'aiToken', 'aiModel', 'aiCalls', 'aiLastAt', 'aiError'].forEach(function (k) {
+    props_().deleteProperty(k);
+  });
+  if (!fbNeeded_()) fbForget_();
+  return aiStatus_();
+}
+
+// 問 Cloudflare 的 AI（OpenAI 的格式）；回傳 { ok, message } 或 { ok: false, kind, message }
+function aiChat_(cfg, messages, tools, maxTokens) {
+  var url = 'https://api.cloudflare.com/client/v4/accounts/' + encodeURIComponent(cfg.account) + '/ai/v1/chat/completions';
+  var body = { model: cfg.model, messages: messages, max_completion_tokens: maxTokens || 700, temperature: 0.3, chat_template_kwargs: { enable_thinking: false } };
+  if (tools) {
+    body.tools = tools;
+    body.tool_choice = 'auto';
+  }
+  var res = aiFetch_(url, cfg.token, body);
+  if (!res.ok && res.code === 400 && res.kind === 'failed') {
+    // 這個模型不認得某些參數：用最基本的再試一次
+    delete body.chat_template_kwargs;
+    body.max_tokens = body.max_completion_tokens;
+    delete body.max_completion_tokens;
+    delete body.temperature;
+    res = aiFetch_(url, cfg.token, body);
+  }
+  return res;
+}
+
+function aiFetch_(url, token, body) {
+  var r;
+  try {
+    r = UrlFetchApp.fetch(url, { method: 'post', contentType: 'application/json', headers: { Authorization: 'Bearer ' + token }, payload: JSON.stringify(body), muteHttpExceptions: true });
+  } catch (err) {
+    return { ok: false, kind: 'network', code: 0, message: message_(err) };
+  }
+  var code = r.getResponseCode();
+  var j = json_(r.getContentText());
+  var root = j.result && j.result.choices ? j.result : j; // 有的回傳包在 result 裡
+  if (code === 200 && root.choices && root.choices.length) return { ok: true, code: 200, message: root.choices[0].message || {} };
+  var errs = (j.errors || []).map(function (e) { return (e.code ? e.code + ' ' : '') + (e.message || ''); }).join('；');
+  if (!errs && j.error) errs = typeof j.error === 'string' ? j.error : j.error.message || JSON.stringify(j.error);
+  if (!errs) errs = 'HTTP ' + code;
+  var kind = 'failed';
+  if (code === 429 || /3036|daily free allocation|neurons/i.test(errs)) kind = 'quota';
+  else if (code === 410 || /5035|5028|5007|no such model|deprecat|workers paid/i.test(errs)) kind = 'model';
+  else if (code === 401 || /10000|authentication|unauthori[sz]ed|invalid api token|token/i.test(errs) && code === 403) kind = 'auth';
+  else if (code === 404 || /7003|could not route|account/i.test(errs)) kind = 'account';
+  return { ok: false, kind: kind, code: code, message: errs.slice(0, 300) };
+}
+
+function aiCount_() {
+  var day = Utilities.formatDate(new Date(), 'UTC', 'yyyy-MM-dd');
+  var calls = json_(prop_('aiCalls'));
+  props_().setProperties({ aiCalls: JSON.stringify({ day: day, n: (calls.day === day ? Number(calls.n) || 0 : 0) + 1 }), aiLastAt: String(Date.now()) });
+}
+
+// 跟 AI 來回：AI 要用工具就幫它跑（寫入馬上存），直到它說出答案
+// 回傳 { text, changed, confirm（要刪的任務 id）, error }
+function aiAnswer_(text, history, opts) {
+  var cfg = aiCfg_();
+  if (!cfg) return { error: 'off' };
+  var settings = fsGet_('meta/settings') || {};
+  rememberLook_(settings);
+  var zone = zoneOf_(settings);
+  var ctx = function () {
+    return {
+      today: Utilities.formatDate(new Date(), zone, 'yyyy-MM-dd'),
+      hm: Utilities.formatDate(new Date(), zone, 'HH:mm'),
+      zone: zone,
+      now: Date.now(),
+      settings: settings,
+      state: json_(prop_('lineState')),
+      load: function (col) { return fsList_(col); },
+      events: function (from, to) { return botEvents_(from, to, zone, settings); },
+      holiday: function (d) { return holidayName_(d, zone); },
+      weather: function (place) { return weatherRaw_(place); },
+      site: prop_('siteUrl'),
+      newId: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
+    };
+  };
+  var started = Date.now();
+  aiCount_(); // 問了幾次（一個問題算一次；AI 要用工具的話，背後會來回好幾趟）
+  var messages = [{ role: 'system', content: PlannerBot.aiSystem(ctx()) }].concat(history || []).concat([{ role: 'user', content: String(text).slice(0, 1000) }]);
+  var tools = PlannerBot.aiTools();
+  var out = { text: '', changed: false, confirm: '', error: '', zone: zone };
+  for (var round = 0; round <= AI_ROUNDS; round++) {
+    var last = round === AI_ROUNDS || Date.now() - started > AI_TIME; // 最後一次：不給工具，請它直接回答
+    var res = aiChat_(cfg, messages, last ? null : tools, 700);
+    if (!res.ok && res.kind === 'model' && cfg.model !== AI_MODELS[1]) {
+      cfg.model = AI_MODELS[1];
+      props_().setProperty('aiModel', cfg.model);
+      res = aiChat_(cfg, messages, last ? null : tools, 700);
+    }
+    if (!res.ok) {
+      out.error = res.kind;
+      out.message = res.message;
+      break;
+    }
+    var msg = res.message || {};
+    var calls = (msg.tool_calls || []).filter(function (c) { return c && c.function && c.function.name; }).slice(0, 6);
+    if (!calls.length || last) {
+      out.text = String(msg.content || '');
+      break;
+    }
+    messages.push({
+      role: 'assistant',
+      content: msg.content || '',
+      tool_calls: calls.map(function (c, i) {
+        var args = c.function.arguments;
+        return { id: c.id || 'call' + round + '_' + i, type: 'function', function: { name: c.function.name, arguments: typeof args === 'string' ? args : JSON.stringify(args || {}) } };
+      }),
+    });
+    for (var i = 0; i < calls.length; i++) {
+      var call = messages[messages.length - 1].tool_calls[i];
+      var t = PlannerBot.aiTool(ctx(), call.function.name, call.function.arguments, { confirmDelete: !(opts && opts.noConfirm) });
+      if (t.writes && t.writes.length) {
+        fsCommit_(t.writes);
+        out.changed = true;
+        if (t.writes.some(function (w) { return w.col === 'tasks'; })) CacheService.getScriptCache().remove('remindPlan');
+      }
+      if (t.last !== undefined && (t.writes && t.writes.length || call.function.name === 'undo_last_change')) {
+        var st = json_(prop_('lineState'));
+        st.last = t.last || null;
+        props_().setProperty('lineState', JSON.stringify(st));
+      }
+      if (t.confirmDelete) out.confirm = t.confirmDelete;
+      messages.push({ role: 'tool', tool_call_id: call.id, name: call.function.name, content: String(t.content).slice(0, 8000) });
+    }
+  }
+  if (out.error) props_().setProperty('aiError', ((out.message || out.error) + '').slice(0, 300));
+  else props_().deleteProperty('aiError');
+  return out;
+}
+
+// 額度用完的時候說幾點恢復（Cloudflare 每天 UTC 半夜 12 點重新算）
+function aiResetAt_(zone) {
+  var d = new Date();
+  var next = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1));
+  return Utilities.formatDate(next, zone || 'UTC', 'HH:mm').replace(/^0/, '');
+}
+
+function aiErrorText_(out, zone) {
+  if (out.error === 'quota') return '今天免費的 AI 額度用完了，' + aiResetAt_(zone) + ' 之後就會恢復。\n一般的指令照常能用，例如「明天下午3點 看牙醫」「今天行程」。';
+  if (out.error === 'auth' || out.error === 'account') return 'AI 小幫手連不上 Cloudflare（權杖或帳戶 ID 不能用了）。\n到計劃版「設定 → AI 助理」重新貼一次。';
+  if (out.error === 'off') return 'AI 小幫手沒有打開：到計劃版「設定 → AI 助理」打開。';
+  return 'AI 小幫手這次沒有回應，等一下再問一次看看。\n一般的指令照常能用，例如「明天下午3點 看牙醫」。';
+}
+
+// LINE：看不懂的句子交給 AI，回覆一張卡片（要刪東西的話，再加一張確認卡片）
+function aiLine_(text) {
+  var user = prop_('lineUser');
+  if (user) lineApi_('post', '/chat/loading/start', { chatId: user, loadingSeconds: 30 });
+  var state = json_(prop_('lineState'));
+  var history = state.ai && Date.now() - (Number(state.ai.at) || 0) < 30 * 60000 ? (state.ai.msgs || []).slice(-8) : [];
+  var out = aiAnswer_(text, history);
+  if (out.error) return PlannerBot.textReply(lookCtx_(), aiErrorText_(out, out.zone || zoneOf_({})), []);
+  var answer = PlannerBot.aiClean(out.text);
+  var st = json_(prop_('lineState'));
+  st.ai = { at: Date.now(), msgs: history.concat([{ role: 'user', content: String(text).slice(0, 500) }, { role: 'assistant', content: answer.slice(0, 800) }]).slice(-8) };
+  props_().setProperty('lineState', JSON.stringify(st));
+  var reply = PlannerBot.aiReply(lookCtx_(), answer, { changed: out.changed });
+  if (out.confirm) reply.extra = [botHandle_({ act: 'a=del&id=' + encodeURIComponent(out.confirm) })];
+  return reply;
+}
+
+// 計劃版的「問問看」：不用 LINE 也能試（不記前面聊過的）
+function aiAsk_(req) {
+  var q = String(req.text || '').trim();
+  if (!q) return { ok: false, error: 'ai-empty' };
+  if (!aiCfg_()) return { ok: false, error: 'ai-off' };
+  var out = aiAnswer_(q, [], { noConfirm: false });
+  if (out.error) return { ok: false, error: 'ai-' + out.error, message: aiErrorText_(out, out.zone || zoneOf_({ timeZone: req.zone })) };
+  return { ok: true, text: PlannerBot.aiClean(out.text), changed: out.changed, confirm: !!out.confirm };
+}
+
+// ---------- Claude 的連接器（MCP）：在 Claude 的聊天、語音模式、CarPlay 裡問你的計劃版 ----------
+// 在計劃版「設定 → Claude 語音助理」打開，會給你一個網址（這個 Apps Script 的網址 + ?mcp=密碼），
+// 加到 Claude 的「連接器」裡。Claude 從 Anthropic 的伺服器打這個網址（JSON-RPC），工具在 PlannerBot（linebot.js）裡。
+var MCP_PROTOCOLS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+
+function mcpSetup_(req) {
+  var p = props_();
+  if (!fbRemember_(req.firebase) && !prop_('fbRefresh')) return { ok: false, error: 'mcp-firebase', message: 'missing' };
+  try {
+    fsGet_('meta/settings');
+  } catch (err) {
+    return { ok: false, error: 'mcp-firebase', message: message_(err) };
+  }
+  if (!prop_('mcpKey') || req.rotate) p.setProperty('mcpKey', randomKey_(40));
+  // 轉接站（Cloudflare Worker）的網址：計劃版測過可以用才存
+  if (req.relay !== undefined) {
+    var relay = String(req.relay || '').trim().replace(/\/+$/, '');
+    if (relay && !/^https:\/\/[\w.-]+(?::\d+)?$/.test(relay)) return { ok: false, error: 'mcp-relay' };
+    if (relay) p.setProperty('mcpRelay', relay);
+    else p.deleteProperty('mcpRelay');
+  }
+  p.deleteProperty('mcpError');
+  return mcpStatus_();
+}
+
+function mcpStatus_() {
+  var key = prop_('mcpKey');
+  var calls = json_(prop_('mcpCalls'));
+  return {
+    ok: true,
+    on: !!key,
+    mcpKey: key,
+    relay: prop_('mcpRelay'),
+    lastAt: Number(prop_('mcpLastAt')) || 0,
+    lastTool: prop_('mcpLastTool'),
+    lastError: prop_('mcpError'),
+    callsToday: calls.day === Utilities.formatDate(new Date(), 'UTC', 'yyyy-MM-dd') ? Number(calls.n) || 0 : 0,
+    tools: PlannerBot.ASSISTANT_TOOL_NAMES.length,
+  };
+}
+
+function mcpOff_() {
+  ['mcpKey', 'mcpRelay', 'mcpLastAt', 'mcpLastTool', 'mcpError', 'mcpCalls'].forEach(function (k) {
+    props_().deleteProperty(k);
+  });
+  if (!fbNeeded_()) fbForget_(); // LINE 機器人、AI 小幫手也沒有在用：計劃版的登入一起拿掉
+  return mcpStatus_();
+}
+
+// 用瀏覽器打開連接器的網址：說明一下就好（Claude 用的是 POST）
+function mcpGet_(e) {
+  var key = prop_('mcpKey');
+  var ok = key && String(e.parameter.mcp) === key;
+  return ContentService.createTextOutput(ok ? '外接大腦的連接器：把這個網址加到 Claude 的「連接器」就能用。' : '這個連接器的網址不對，或已經關掉了。');
+}
+
+function mcpOut_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function mcp_(e) {
+  var key = prop_('mcpKey');
+  if (!key || String(e.parameter.mcp) !== key) {
+    return mcpOut_({ jsonrpc: '2.0', id: null, error: { code: -32001, message: '外接大腦：連接器的網址不對，或已經關掉了。到計劃版「設定 → Claude 語音助理」拿新的網址。' } });
+  }
+  var body;
+  try {
+    body = JSON.parse((e.postData && e.postData.contents) || '');
+  } catch (err) {
+    return mcpOut_({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+  }
+  var batch = Array.isArray(body);
+  var list = batch ? body : [body];
+  var outs = [];
+  for (var i = 0; i < list.length; i++) {
+    var r = mcpOne_(list[i]);
+    if (r) outs.push(r);
+  }
+  // 只有通知（沒有 id）：不用回東西
+  if (!outs.length) return ContentService.createTextOutput('');
+  return mcpOut_(batch ? outs : outs[0]);
+}
+
+function mcpOne_(msg) {
+  var hasId = msg && msg.id !== undefined && msg.id !== null;
+  if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+    return hasId ? { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Invalid Request' } } : null;
+  }
+  try {
+    var result = mcpMethod_(msg.method, msg.params || {});
+    return hasId ? { jsonrpc: '2.0', id: msg.id, result: result } : null;
+  } catch (err) {
+    return hasId ? { jsonrpc: '2.0', id: msg.id, error: { code: err && err.rpcCode ? err.rpcCode : -32603, message: message_(err) } } : null;
+  }
+}
+
+function mcpMethod_(method, params) {
+  if (method === 'initialize') {
+    var want = String(params.protocolVersion || '');
+    return {
+      protocolVersion: MCP_PROTOCOLS.indexOf(want) >= 0 ? want : MCP_PROTOCOLS[0],
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: { name: 'planner', title: '外接大腦', version: String(VERSION) },
+      instructions: PlannerBot.ASSISTANT_INSTRUCTIONS,
+    };
+  }
+  if (method === 'ping') return {};
+  if (method === 'tools/list') return { tools: PlannerBot.ASSISTANT_TOOLS };
+  if (method === 'tools/call') return mcpCall_(String(params.name || ''), params.arguments || {});
+  if (method === 'resources/list') return { resources: [] };
+  if (method === 'resources/templates/list') return { resourceTemplates: [] };
+  if (method === 'prompts/list') return { prompts: [] };
+  if (method === 'logging/setLevel') return {};
+  if (/^notifications\//.test(method)) return {};
+  var err = new Error('Method not found: ' + method);
+  err.rpcCode = -32601;
+  throw err;
+}
+
+function mcpCall_(name, args) {
+  if (PlannerBot.ASSISTANT_TOOL_NAMES.indexOf(name) < 0) {
+    var err = new Error('Unknown tool: ' + name);
+    err.rpcCode = -32602;
+    throw err;
+  }
+  var p = props_();
+  var day = Utilities.formatDate(new Date(), 'UTC', 'yyyy-MM-dd');
+  var calls = json_(prop_('mcpCalls'));
+  p.setProperties({ mcpCalls: JSON.stringify({ day: day, n: (calls.day === day ? Number(calls.n) || 0 : 0) + 1 }), mcpLastAt: String(Date.now()), mcpLastTool: name });
+  var out;
+  try {
+    var settings = fsGet_('meta/settings') || {};
+    var zone = zoneOf_(settings);
+    var state = json_(prop_('lineState'));
+    out = PlannerBot.assistantTool({
+      today: Utilities.formatDate(new Date(), zone, 'yyyy-MM-dd'),
+      hm: Utilities.formatDate(new Date(), zone, 'HH:mm'),
+      zone: zone,
+      now: Date.now(),
+      settings: settings,
+      state: state,
+      load: function (col) { return fsList_(col); },
+      events: function (from, to) { return botEvents_(from, to, zone, settings); },
+      holiday: function (d) { return holidayName_(d, zone); },
+      weather: function (place) { return weatherRaw_(place); },
+      site: prop_('siteUrl'),
+      newId: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
+    }, name, args);
+    if (!out.error && out.writes && out.writes.length) {
+      fsCommit_(out.writes);
+      if (out.writes.some(function (w) { return w.col === 'tasks'; })) CacheService.getScriptCache().remove('remindPlan');
+      // 「復原」跟 LINE 共用：只改最後一個改動，其他的（一題一題問到哪裡）不動
+      var fresh = json_(prop_('lineState'));
+      fresh.last = out.last || null;
+      p.setProperty('lineState', JSON.stringify(fresh));
+    }
+  } catch (e) {
+    out = { error: '讀寫計劃版的時候出錯了：' + message_(e) };
+  }
+  if (out.error) {
+    p.setProperty('mcpError', String(out.error).slice(0, 300));
+    return { content: [{ type: 'text', text: out.error }], isError: true };
+  }
+  p.deleteProperty('mcpError');
+  return { content: [{ type: 'text', text: JSON.stringify(out.data) }] };
 }
 
 // ---------- 讀寫 Firebase（用你在計劃版登入的帳號，規則跟網站一樣） ----------

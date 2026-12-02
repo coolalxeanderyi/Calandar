@@ -9,11 +9,11 @@ import { parseMoney, catsOf, catOf, fmtMoney, summarize, roundMoney, fallbackCat
 import { parseShop, shopCatsOf, shopCatOf, guessShopCat } from './shoplist.js';
 import {
   normalize, normalizeSettings, newDoc, expandTasks, isDone, isRepeating, compareTasks, endTime, MAX_TAGS, TAG_COLORS, MONEY_MAX,
-  classesOn, classStatus, compareClasses, classTime, remindMinutes,
+  classesOn, classStatus, compareClasses, classTime, remindMinutes, repeatLabel, goalProgress,
 } from './model.js';
 import { parseFriend, birthdayInfo } from './friends.js';
 import { dateInfo, emojiOf } from './dates.js';
-import { addDays, diffDays, fmtShort, weekdayOf, weekStartKey, orderedWeekdays, WEEKDAYS } from './utils.js';
+import { addDays, diffDays, fmtShort, weekdayOf, weekStartKey, orderedWeekdays, WEEKDAYS, isDateKey } from './utils.js';
 import { friendFor, mergeResponse } from './forms.js';
 import { parseWeather, weatherLine } from './weather.js';
 import {
@@ -23,6 +23,8 @@ import {
 } from './lineflex.js';
 
 export { weatherUrl } from './weather.js'; // Apps Script 問天氣用的網址（跟網站一樣）
+export { ASSISTANT_TOOLS, ASSISTANT_INSTRUCTIONS, ASSISTANT_TOOL_NAMES } from './assistant.js'; // Claude 連接器的工具
+import { ASSISTANT_TOOLS, ASSISTANT_INSTRUCTIONS } from './assistant.js';
 export { siteBase } from './lineflex.js'; // 網站的網址（卡片的主題橫幅放在那裡）
 export { addDays }; // Apps Script 算日期用
 
@@ -30,6 +32,10 @@ const LIST_MAX = 30; // 「完成 3」最多記得幾項
 const UNDO_FOR = 60 * 60_000; // 一小時內可以「復原」
 const FLOW_FOR = 15 * 60_000; // 問到一半，15 分鐘沒回就當作不記了
 const LIST_FOR = 30 * 60_000; // 剛看過清單 30 分鐘內，直接打數字就是「完成」
+// LINE 的 AI 小幫手（有打開才有）：一般指令照舊；看不懂的句子裡有這些（問句、請它幫忙、要改東西），才交給 AI
+const AI_PREFIX = /^(?:ai|小幫手|助理)[\s,，:：、]+/i;
+const AI_HINT = /[?？]|嗎|呢|幫我|幫忙|麻煩|請你|可以|能不能|可不可以|怎麼|怎樣|什麼|甚麼|哪|幾點|幾天|幾件|幾次|多少|多久|有沒有|是不是|要不要|會不會|提醒我|記得|取消|刪掉|刪除|改到|改成|移到|延到|挪到|順延|延後|提前|空檔|有空|比較|建議|安排|規劃|計畫|計劃|整理|總結|分析|為什麼|如果|應該|覺得|告訴我|跟我說|查一下|看一下/;
+const AI_TALK_FOR = 10 * 60_000; // 剛跟 AI 聊過 10 分鐘內：看不懂的話也交給 AI（例如它問「幾點？」你回「三點」）
 
 // LINE 選單的六格送出來的字（tools 和 Apps Script 的選單設定也用這些）
 export const MENU = [
@@ -222,6 +228,79 @@ export function eveningConfig(raw) {
     week: r.week !== false,
   };
 }
+// Claude 連接器（語音助理）：執行一個工具，回傳 { data, error, writes, last }
+// data 是給 Claude 看的資料；writes 跟 LINE 一樣交給 Apps Script 寫進 Firebase；last 是「復原」要用的（跟 LINE 共用）
+export function assistantTool(ctx, name, args) {
+  const bot = makeBot(ctx);
+  let data = null;
+  let error = '';
+  try {
+    data = bot.tool(name, args);
+  } catch (err) {
+    error = err && err.message ? err.message : String(err);
+  }
+  const r = bot.result();
+  return { data, error, writes: error ? [] : r.writes, last: r.state.last === undefined ? (ctx.state || {}).last || null : r.state.last };
+}
+
+// ---------- LINE 的 AI 小幫手（Cloudflare 的免費 AI）：Apps Script 問 AI，AI 用跟 Claude 連接器同一套工具 ----------
+export const AI_LABEL = '🤖 小幫手';
+// 給 AI 看的說明：連接器的說明＋現在幾點＋LINE 的寫法
+export function aiSystem(ctx) {
+  const today = ctx.today;
+  return [
+    '你是使用者的計劃版「外接大腦」裡的 LINE 小幫手。',
+    ASSISTANT_INSTRUCTIONS,
+    `現在是 ${today}（星期${WEEKDAYS[weekdayOf(today)]}）${ctx.hm || ''}，時區 ${ctx.zone || ''}。`,
+    'LINE 不會顯示 Markdown：不要用 **粗體**、# 標題、表格；要列點的話每行用「・」開頭。',
+    '回覆簡短（大約 150 字以內），口氣像朋友。有新增或修改的話，清楚說做了什麼（哪一天、幾點）。',
+    '刪除任務時，LINE 會跳出一張卡片讓使用者自己按「確定刪掉」，你只要說「請按確定」就好。',
+    '使用者只是聊天或問一般的問題，可以直接回答，不用查計劃版。',
+  ].join('\n');
+}
+// 工具：OpenAI 的格式（Cloudflare 的 AI 用這個）
+export function aiTools() {
+  return ASSISTANT_TOOLS.map((t) => ({ type: 'function', function: { name: t.name, description: `${t.title}：${t.description}`, parameters: t.inputSchema } }));
+}
+// AI 的回答整理成 LINE 看得懂的：拿掉思考過程、Markdown
+export function aiClean(raw) {
+  let s = String(raw || '');
+  s = s.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*<\/think>/i, '');
+  s = s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/__(.+?)__/g, '$1').replace(/`([^`\n]+)`/g, '$1');
+  s = s.replace(/^#{1,6}\s*/gm, '').replace(/^\s*[-*•]\s+/gm, '・').replace(/^\s*\|.*\|\s*$/gm, (row) => row.replace(/^\s*\||\|\s*$/g, '').split('|').map((x) => x.trim()).filter((x) => x && !/^:?-+:?$/.test(x)).join('　'));
+  return s.replace(/\n{3,}/g, '\n\n').trim().slice(0, 1800);
+}
+// AI 的回答變成卡片；有改東西的話下面放「復原」
+export function aiReply(ctx, text, { changed = false } = {}) {
+  const bot = makeBot({ today: '', state: {}, load: () => [], newId: () => '', ...ctx });
+  bot.labelled(aiClean(text) || '嗯…我想不出來，換個說法再問一次看看？', AI_LABEL);
+  bot.setQuick(changed ? ['復原'] : []);
+  return bot.result();
+}
+// AI 叫了一個工具：參數是 JSON 字串（也接受物件）；刪除要先問（LINE 上跳出卡片讓使用者自己按確定）
+export function aiTool(ctx, name, rawArgs, { confirmDelete = true } = {}) {
+  let args = rawArgs;
+  if (typeof rawArgs === 'string') {
+    try {
+      args = rawArgs.trim() ? JSON.parse(rawArgs) : {};
+    } catch {
+      return { content: JSON.stringify({ error: '參數要是 JSON' }), error: '參數要是 JSON', writes: [] };
+    }
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) args = {};
+  if (confirmDelete && name === 'delete_task') {
+    const t = (ctx.load('tasks') || []).find((x) => x && x.id === String(args.id || ''));
+    if (!t) return { content: JSON.stringify({ error: '找不到這個任務，可能已經刪掉了' }), error: '找不到', writes: [] };
+    return {
+      content: JSON.stringify({ ok: false, needs_confirmation: true, summary: `還沒刪：LINE 上會跳出一張卡片，使用者按「確定刪掉」才會刪「${t.title}」` }),
+      confirmDelete: t.id,
+      writes: [],
+    };
+  }
+  const out = assistantTool(ctx, name, args);
+  return { content: JSON.stringify(out.error ? { error: out.error } : out.data), error: out.error, writes: out.writes, last: out.last };
+}
+
 // 一週的最後一天（weekStart：0 星期日開始、1 星期一開始）
 export const weekEndDay = (weekStart) => ((weekStart === 0 ? 0 : 1) + 6) % 7;
 // opts.weekEnd：網站上的預覽，當作今天是一週的最後一天
@@ -1446,6 +1525,7 @@ function makeBot(ctx) {
   // 今天還沒做完的、逾期的；都做完了就不傳（empty）
   // 一週的最後一天（cfg.week）：再附上下週一覽；今天都做完了，但下週有事，也照樣傳
   let empty = false;
+  let askAi = ''; // 這句要交給 AI 小幫手（Apps Script 會去問 AI，再回覆你）
   // 下週每天有幾件事（任務、Google 日曆的行程），最早的那一件，國定假日；還有下週的生日和重要日子
   function weekAhead() {
     const from = addDays(today, 1);
@@ -2105,6 +2185,11 @@ function makeBot(ctx) {
         return;
       }
     }
+    // 看不懂的句子：有打開 AI 小幫手的話，問句、請它幫忙、正在跟它聊的，交給 AI（Apps Script 去問）；其他的照舊當成一件任務
+    if (ctx.ai && (AI_PREFIX.test(text) || AI_HINT.test(text) || text.length > 40 || (state.ai && now - (state.ai.at || 0) < AI_TALK_FOR))) {
+      askAi = text.replace(AI_PREFIX, '').trim() || text;
+      return;
+    }
     addTask(text);
   }
 
@@ -2129,7 +2214,492 @@ function makeBot(ctx) {
     return { flex: textBubble(look, reply, { label: flow }), alt: flow && title !== flow ? `${flow}：${title}` : title };
   }
 
+  // ---------- Claude 連接器（語音助理）的工具 ----------
+  // 回傳資料（不是卡片），Claude 再用自己的話說給你聽；寫入跟 LINE 一樣放在 writes，也可以「復原」
+  const toolFail = (msg) => {
+    throw Object.assign(new Error(msg), { toolError: true });
+  };
+  const dateArg = (v, name) => {
+    if (v === undefined || v === null || v === '') return '';
+    if (!isDateKey(String(v))) toolFail(`${name} 要寫成 YYYY-MM-DD，例如 ${today}`);
+    return String(v);
+  };
+  const timeArg = (v) => {
+    if (v === undefined || v === null || v === '') return '';
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(v).trim());
+    if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) toolFail('time 要寫成 HH:MM（24 小時制），例如 14:30');
+    return `${pad2(Number(m[1]))}:${m[2]}`;
+  };
+  const textArg = (v, n) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
+  // 空的欄位不放，資料短一點（Claude 讀得快，也省字）
+  const tidy = (o) => {
+    const out = {};
+    for (const [k, v] of Object.entries(o)) {
+      if (v === undefined || v === null || v === '' || v === false || (Array.isArray(v) && !v.length)) continue;
+      out[k] = v;
+    }
+    return out;
+  };
+  const weekdayName = (key) => `星期${WEEKDAYS[weekdayOf(key)]}`;
+  const tagNames = (ids) => (ids || []).map((id) => settings.tags.find((g) => g.id === id)?.name).filter(Boolean);
+  const remindText = (t) => {
+    if (!t.date) return '';
+    const m = remindMinutes(t);
+    if (m === null) return '不提醒';
+    if (!t.time) return '前一天晚上 9 點';
+    if (m === 0) return '準時';
+    if (m === 1440) return '前一天';
+    return m >= 60 ? `前 ${m / 60} 小時` : `前 ${m} 分鐘`;
+  };
+  const REMIND_ARG = { default: null, none: -1, at_time: 0, 5: 5, 10: 10, 30: 30, 60: 60 };
+  const remindArg = (v, time) => {
+    if (v === undefined || v === null || v === '') return undefined;
+    const key = String(v);
+    if (key === 'day_before') return time ? 1440 : 180;
+    if (!(key in REMIND_ARG)) toolFail('remind 只能是 default、none、at_time、5、10、30、60、day_before');
+    // 整天的任務只有「前一天晚上 9 點」或不提醒
+    if (!time && REMIND_ARG[key] !== null && REMIND_ARG[key] !== -1) return 180;
+    return REMIND_ARG[key];
+  };
+  function taskData(t) {
+    const goal = t.goalId ? load('goals').find((g) => g.id === t.goalId) : null;
+    return tidy({
+      id: t.id,
+      title: t.title,
+      when: whenOf(t),
+      date: t.date,
+      time: t.time,
+      end: t.time ? endTime(t) : '',
+      done: isDone(t),
+      repeat: isRepeating(t) ? repeatLabel(t) : '',
+      occurrence_date: t.occ || '',
+      important: t.priority === 'high',
+      tags: tagNames(t.tags),
+      goal: goal ? goal.title : '',
+      remind: remindText(t),
+      notes: t.notes ? clip(t.notes, 300) : '',
+      checklist: t.checklist.slice(0, 12).map((c) => `${c.done ? '☑' : '☐'} ${c.text}`),
+    });
+  }
+  const classData = (c) => tidy({ name: c.name, start: c.start, end: c.end, room: c.room, teacher: c.teacher });
+  const eventData = (e) => tidy({ time: e.allDay ? '' : e.time, end: e.end, all_day: !!e.allDay, title: e.title });
+  function holidayOf(key) {
+    if (typeof ctx.holiday !== 'function') return '';
+    try {
+      return clip(String(ctx.holiday(key) || '').trim(), 20);
+    } catch {
+      return '';
+    }
+  }
+  function eventsIn(from, to) {
+    if (typeof ctx.events !== 'function') return { list: [], error: '' };
+    try {
+      return { list: (ctx.events(from, to) || []).filter((e) => e && typeof e === 'object'), error: '' };
+    } catch {
+      return { list: [], error: 'Google 日曆暫時讀不到' };
+    }
+  }
+  // 每一天：課、Google 日曆的行程、任務（重複的也展開）、國定假日（國定假日不列課表的課，跟每天的訊息一樣）
+  function daysData(from, to) {
+    const tasks = expandTasks(load('tasks'), from, to).sort(compareTasks);
+    const ev = eventsIn(from, to);
+    const classes = load('classes');
+    const days = [];
+    for (let k = from; k <= to; k = addDays(k, 1)) {
+      const holiday = holidayOf(k);
+      const weekend = [0, 6].includes(weekdayOf(k));
+      const cls = holiday && !weekend ? [] : classesOn(classes, k);
+      days.push(tidy({
+        date: k,
+        weekday: weekdayName(k),
+        label: dayLabel(k, today),
+        holiday: holiday ? `${holiday}（放假${!weekend && classesOn(classes, k).length ? '，課表的課沒有列出來' : ''}）` : '',
+        classes: cls.map(classData),
+        events: ev.list.filter((e) => e.date === k).map(eventData),
+        tasks: tasks.filter((t) => t.date === k).map(taskData),
+      }));
+    }
+    return { days, error: ev.error };
+  }
+  const nowInfo = () => tidy({ date: today, weekday: weekdayName(today), time: ctx.hm || '', timezone: ctx.zone || settings.timeZone || '' });
+  function moneyBrief() {
+    const cats = catsOf(settings);
+    const month = today.slice(0, 7);
+    const entries = load('ledger');
+    const m = summarize(entries.filter((e) => e.date.slice(0, 7) === month), LEDGER_CURRENCY, cats);
+    const d = summarize(entries.filter((e) => e.date === today), LEDGER_CURRENCY, cats);
+    return tidy({
+      currency: LEDGER_CURRENCY,
+      today_spent: d.out,
+      month_spent: m.out,
+      month_income: m.in,
+      monthly_budget: settings.budget || '',
+      budget_left: settings.budget ? roundMoney(settings.budget - m.out, LEDGER_CURRENCY) : '',
+    });
+  }
+  function weatherInfo() {
+    const place = settings.weatherPlace;
+    if (!place || typeof ctx.weather !== 'function') return '';
+    try {
+      const raw = ctx.weather(place);
+      const data = raw && Array.isArray(raw.days) ? raw : parseWeather(raw);
+      return data ? weatherLine(data, place, now) || '' : '';
+    } catch {
+      return '';
+    }
+  }
+  const catName = (e, cats) => {
+    const c = catOf(e, cats);
+    return c ? c.name : '';
+  };
+  // 照名字找記帳分類（一樣的優先，再來是包含）
+  function catByName(name, type, cats) {
+    const want = String(name || '').trim().toLowerCase();
+    if (!want) return null;
+    const same = cats.filter((c) => c.type === type);
+    return same.find((c) => c.name.toLowerCase() === want) || same.find((c) => c.name.toLowerCase().includes(want) || want.includes(c.name.toLowerCase())) || null;
+  }
+  const findOne = (col, id, what) => {
+    const hit = load(col).find((x) => x.id === String(id || ''));
+    if (!hit) toolFail(`找不到這個${what}（id ${id}），可能已經在網站上刪掉了；先用查詢的工具拿最新的 id`);
+    return hit;
+  };
+
+  const TOOLS = {
+    get_today(a) {
+      const key = dateArg(a.date, 'date') || today;
+      const { days, error } = daysData(key, key);
+      const out = { now: nowInfo(), ...days[0] };
+      if (error) out.calendar_error = error;
+      if (key !== today) return out;
+      const tasks = load('tasks');
+      const overdue = tasks.filter((t) => !isRepeating(t) && !isDone(t) && t.date && t.date < today).sort(compareTasks);
+      if (overdue.length) out.overdue = overdue.slice(0, 20).map(taskData);
+      const noDate = tasks.filter((t) => !t.date && !isDone(t)).length;
+      if (noDate) out.todo_without_date = noDate;
+      const weather = weatherInfo();
+      if (weather) out.weather = weather;
+      const soon = soonDates(7);
+      if (soon.length) out.birthdays_and_dates_soon = soon.map((s) => `${s.emoji} ${s.text}：${s.when}`);
+      out.money = moneyBrief();
+      const shop = load('shopping').filter((i) => !i.done);
+      if (shop.length) out.shopping_to_buy = shop.slice(0, 15).map((i) => `${i.name}${i.qty ? ` ${i.qty}` : ''}`);
+      return out;
+    },
+    get_schedule(a) {
+      const from = dateArg(a.from, 'from') || today;
+      const to = dateArg(a.to, 'to') || addDays(from, 6);
+      if (to < from) toolFail('to 不能比 from 早');
+      if (diffDays(from, to) > 30) toolFail('一次最多看 31 天，分成幾段來看');
+      const { days, error } = daysData(from, to);
+      return tidy({ now: nowInfo(), from, to, days, calendar_error: error });
+    },
+    list_tasks(a) {
+      const which = ['open', 'overdue', 'no_date', 'repeating', 'done'].includes(a.which) ? a.which : 'open';
+      const limit = Math.min(Math.max(Math.round(Number(a.limit) || 40), 1), 100);
+      const tasks = load('tasks');
+      let list;
+      if (which === 'repeating') {
+        list = tasks.filter((t) => isRepeating(t) && !(t.repeatUntil && t.repeatUntil < today)).sort((x, y) => (x.time || '99') < (y.time || '99') ? -1 : 1);
+        return {
+          which,
+          count: list.length,
+          tasks: list.slice(0, limit).map((t) => tidy({ id: t.id, title: t.title, repeat: repeatLabel(t), time: t.time, end: t.time ? endTime(t) : '', since: t.date, until: t.repeatUntil, important: t.priority === 'high', notes: t.notes ? clip(t.notes, 200) : '' })),
+        };
+      }
+      if (which === 'done') list = tasks.filter((t) => !isRepeating(t) && isDone(t)).sort((x, y) => (y.doneAt || 0) - (x.doneAt || 0));
+      else if (which === 'overdue') list = tasks.filter((t) => !isRepeating(t) && !isDone(t) && t.date && t.date < today).sort(compareTasks);
+      else if (which === 'no_date') list = tasks.filter((t) => !t.date && !isDone(t)).sort(compareTasks);
+      else list = tasks.filter((t) => !isRepeating(t) && !isDone(t)).sort(compareTasks);
+      return { which, today, count: list.length, tasks: list.slice(0, limit).map(taskData), ...(list.length > limit ? { more: list.length - limit } : {}) };
+    },
+    search(a) {
+      const word = textArg(a.query, 60);
+      if (!word) toolFail('query 不能是空的');
+      const key = word.toLowerCase();
+      const has = (...xs) => xs.some((x) => String(x || '').toLowerCase().includes(key));
+      const cats = catsOf(settings);
+      const tasks = load('tasks').filter((t) => has(t.title, t.notes, ...t.checklist.map((c) => c.text)))
+        .sort((x, y) => ((x.date || '9999') < (y.date || '9999') ? 1 : -1));
+      const money = load('ledger').filter((e) => has(e.title, e.note, catName(e, cats))).sort((x, y) => (x.date < y.date ? 1 : -1));
+      const out = { query: word, today };
+      if (tasks.length) out.tasks = tasks.slice(0, 15).map(taskData);
+      if (money.length) {
+        out.money = money.slice(0, 15).map((e) => tidy({ date: e.date, title: e.title, category: catName(e, cats), type: e.type === 'in' ? '收入' : '支出', amount: e.amount, currency: e.currency || LEDGER_CURRENCY, note: e.note }));
+        const spent = money.filter((e) => e.type === 'out' && (e.currency || LEDGER_CURRENCY) === LEDGER_CURRENCY).reduce((s, e) => s + e.amount, 0);
+        out.money_total = tidy({ count: money.length, spent: roundMoney(spent, LEDGER_CURRENCY), currency: LEDGER_CURRENCY });
+      }
+      const shop = load('shopping').filter((i) => has(i.name, i.note, i.store));
+      if (shop.length) out.shopping = shop.slice(0, 10).map((i) => tidy({ id: i.id, name: i.name, qty: i.qty, store: i.store, bought: i.done }));
+      const classes = load('classes').filter((c) => has(c.name, c.room, c.teacher, c.note));
+      if (classes.length) out.classes = classes.slice(0, 10).map((c) => tidy({ ...classData(c), days: c.days.map((d) => `星期${WEEKDAYS[d]}`) }));
+      const friends = load('friends').filter((f) => has(f.name, f.note, f.group, ...f.likes, ...f.dislikes));
+      if (friends.length) out.friends = friends.slice(0, 10).map((f) => tidy({ name: f.name, birthday: f.birthday ? birthdayText(f.birthday) : '', likes: f.likes, dislikes: f.dislikes, note: f.note }));
+      const dates = load('dates').filter((d) => has(d.title, d.note));
+      if (dates.length) out.dates = dates.slice(0, 10).map((d) => tidy({ title: d.title, date: d.date, note: d.note }));
+      const goals = load('goals').filter((g) => has(g.title, g.why, g.area));
+      if (goals.length) out.goals = goals.slice(0, 10).map((g) => tidy({ title: g.title, status: g.status, deadline: g.deadline }));
+      if (Object.keys(out).length === 2) out.found = '找不到';
+      return out;
+    },
+    get_money(a) {
+      const cats = catsOf(settings);
+      const month = typeof a.month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(a.month) ? a.month : '';
+      if (a.month && !month) toolFail('month 要寫成 YYYY-MM，例如 ' + today.slice(0, 7));
+      let from = dateArg(a.from, 'from');
+      let to = dateArg(a.to, 'to');
+      if (month) {
+        from = `${month}-01`;
+        to = `${month}-${pad2(daysInMonth(month))}`;
+      }
+      if (!from && !to) {
+        from = `${today.slice(0, 7)}-01`;
+        to = today;
+      }
+      from = from || to;
+      to = to || today;
+      if (to < from) toolFail('to 不能比 from 早');
+      let entries = load('ledger').filter((e) => e.date >= from && e.date <= to);
+      let cat = null;
+      if (a.category) {
+        cat = catByName(a.category, a.type === 'in' ? 'in' : 'out', cats) || catByName(a.category, a.type === 'out' ? 'out' : 'in', cats);
+        if (!cat) toolFail(`沒有「${a.category}」這個分類；有的分類：${cats.map((c) => c.name).join('、')}`);
+        entries = entries.filter((e) => catOf(e, cats).id === cat.id && e.type === cat.type);
+      }
+      if (a.type === 'in' || a.type === 'out') entries = entries.filter((e) => e.type === a.type);
+      const sum = summarize(entries, LEDGER_CURRENCY, cats);
+      const byCat = [...sum.byCat].sort((x, y) => y[1] - x[1]).map(([id, v]) => {
+        const c = cats.find((x) => x.id === id) || catOf({ cat: id, type: 'out' }, cats);
+        return { category: c.name, spent: v, count: entries.filter((e) => e.type === 'out' && catOf(e, cats).id === id && (e.currency || LEDGER_CURRENCY) === LEDGER_CURRENCY).length };
+      });
+      const wholeMonth = from.slice(8) === '01' && from.slice(0, 7) === to.slice(0, 7) && (to === `${from.slice(0, 7)}-${pad2(daysInMonth(from.slice(0, 7)))}` || (from.slice(0, 7) === today.slice(0, 7) && to === today));
+      const recent = entries.slice().sort((x, y) => (x.date === y.date ? y.createdAt - x.createdAt : x.date < y.date ? 1 : -1));
+      return tidy({
+        from,
+        to,
+        category: cat ? cat.name : '',
+        currency: LEDGER_CURRENCY,
+        spent: sum.out,
+        income: sum.in,
+        net: sum.net,
+        monthly_budget: wholeMonth && !cat && settings.budget ? settings.budget : '',
+        budget_left: wholeMonth && !cat && settings.budget ? roundMoney(settings.budget - sum.out, LEDGER_CURRENCY) : '',
+        by_category: cat ? [] : byCat,
+        other_currencies: [...sum.others].map(([c, o]) => ({ currency: c, spent: o.out, income: o.in })),
+        count: entries.length,
+        entries: recent.slice(0, 60).map((e) => tidy({ date: e.date, title: e.title, category: catName(e, cats), type: e.type === 'in' ? '收入' : '支出', amount: e.amount, currency: e.currency && e.currency !== LEDGER_CURRENCY ? e.currency : '', note: e.note })),
+        more: entries.length > 60 ? entries.length - 60 : '',
+        categories: cats.filter((c) => c.type === (a.type === 'in' ? 'in' : 'out')).map((c) => c.name),
+      });
+    },
+    get_shopping_list(a) {
+      const cats = shopCatsOf(settings);
+      const items = load('shopping');
+      const item = (i) => tidy({ id: i.id, name: i.name, qty: i.qty, store: i.store, category: shopCatOf(i, cats)?.name || '', price: i.price ?? '', note: i.note });
+      const out = { to_buy: items.filter((i) => !i.done).sort((x, y) => x.createdAt - y.createdAt).map(item) };
+      if (a.include_bought) out.bought_recently = items.filter((i) => i.done).sort((x, y) => (y.doneAt || 0) - (x.doneAt || 0)).slice(0, 20).map(item);
+      return out;
+    },
+    get_people(a) {
+      const want = textArg(a.name, 30).toLowerCase();
+      const hit = (...xs) => !want || xs.some((x) => String(x || '').toLowerCase().includes(want));
+      const friends = load('friends').filter((f) => hit(f.name, f.group))
+        .map((f) => ({ f, info: birthdayInfo(f, today) }))
+        .sort((x, y) => (x.info ? x.info.days : 999) - (y.info ? y.info.days : 999));
+      const dates = load('dates').filter((d) => hit(d.title)).map((d) => ({ d, info: dateInfo(d, today) }));
+      return tidy({
+        today,
+        friends: friends.slice(0, 40).map(({ f, info }) => tidy({
+          name: f.name,
+          birthday: f.birthday ? birthdayText(f.birthday) : '',
+          next_birthday: info ? tidy({ date: info.target, days_until: info.days, turning: info.age || '' }) : '',
+          group: f.group,
+          likes: f.likes,
+          dislikes: f.dislikes,
+          note: f.note,
+        })),
+        dates: dates.slice(0, 40).map(({ d, info }) => tidy({
+          title: d.title,
+          date: d.date,
+          kind: { countdown: '倒數日', since: '從這天開始算', birthday: '生日', anniversary: '紀念日' }[d.kind] || d.kind,
+          next: info && !info.past ? info.target : '',
+          days_until: info && !info.past && !info.counting ? info.days : '',
+          day_count: info && info.counting ? info.small : '',
+          passed: info && info.past ? `${-info.days} 天前` : '',
+          note: d.note,
+        })),
+      });
+    },
+    get_goals(a) {
+      const tasks = load('tasks');
+      const goals = load('goals').filter((g) => a.include_done || g.status === 'active');
+      return {
+        today,
+        goals: goals.map((g) => {
+          const p = goalProgress(g, tasks);
+          return tidy({
+            title: g.title,
+            why: g.why ? clip(g.why, 200) : '',
+            status: { active: '進行中', done: '完成了', paused: '暫停' }[g.status],
+            deadline: g.deadline,
+            progress_percent: p.pct,
+            tasks_done: g.progressMode === 'tasks' ? `${p.done}／${p.total}` : '',
+            open_tasks: p.linked.filter((t) => !isDone(t)).sort(compareTasks).slice(0, 10).map(taskData),
+          });
+        }),
+      };
+    },
+    get_timetable() {
+      const list = load('classes').slice().sort(compareClasses);
+      return {
+        today,
+        classes: list.map((c) => tidy({ ...classData(c), days: c.days.map((d) => `星期${WEEKDAYS[d]}`), from: c.from, until: c.until, note: c.note ? clip(c.note, 200) : '' })),
+      };
+    },
+
+    add_task(a) {
+      const title = textArg(a.title, 300);
+      if (!title) toolFail('title 不能是空的');
+      const date = dateArg(a.date, 'date');
+      const time = timeArg(a.time);
+      if (time && !date) toolFail('有時間的話也要給 date');
+      const { ids, created } = tagIds(Array.isArray(a.tags) ? a.tags.filter((x) => typeof x === 'string').slice(0, 5) : []);
+      const data = { title, date, time, priority: a.priority === 'high' ? 'high' : 'none', tags: ids };
+      if (a.duration_minutes !== undefined) data.duration = Math.min(Math.max(Math.round(Number(a.duration_minutes) || 60), 5), 24 * 60);
+      const remind = remindArg(a.remind, time);
+      if (remind !== undefined) data.remind = remind;
+      if (a.notes) data.notes = textArg(a.notes, 2000);
+      load('tasks'); // 先讀進來，新的這件才會一起算
+      const id = create('tasks', data);
+      remember(`新增「${clip(title, 20)}」`);
+      const t = load('tasks').find((x) => x.id === id) || normalize('tasks', { id, ...newDoc('tasks', data) });
+      return tidy({ ok: true, summary: `新增了「${title}」：${whenOf(t)}`, task: taskData(t), new_tags: created.map((g) => g.name) });
+    },
+    update_task(a) {
+      const t = findOne('tasks', a.id, '任務');
+      const patch = {};
+      if (a.title !== undefined) {
+        const title = textArg(a.title, 300);
+        if (!title) toolFail('title 不能是空的');
+        patch.title = title;
+      }
+      if (a.date !== undefined) patch.date = dateArg(a.date, 'date');
+      if (a.time !== undefined) patch.time = timeArg(a.time);
+      if (isRepeating(t) && ('date' in patch || 'time' in patch)) toolFail(`「${t.title}」是重複的任務（${repeatLabel(t)}），日期和時間請使用者到計劃版上改`);
+      if (patch.time && !(patch.date ?? t.date)) patch.date = today;
+      if (patch.date === '') patch.time = '';
+      if (a.duration_minutes !== undefined) patch.duration = Math.min(Math.max(Math.round(Number(a.duration_minutes) || 60), 5), 24 * 60);
+      if (a.priority === 'high' || a.priority === 'normal') patch.priority = a.priority === 'high' ? 'high' : 'none';
+      if (a.notes !== undefined) patch.notes = textArg(a.notes, 2000);
+      const remind = remindArg(a.remind, patch.time ?? t.time);
+      if (remind !== undefined) patch.remind = remind;
+      if (!Object.keys(patch).length) toolFail('沒有要改的東西');
+      update('tasks', t.id, patch, beforeOf(t, patch));
+      remember(`改「${clip(t.title, 20)}」`);
+      const after = { ...t, ...patch };
+      return { ok: true, summary: `改好了「${after.title}」：${whenOf(after)}`, before: taskData(t), task: taskData(after) };
+    },
+    complete_task(a) {
+      const t = findOne('tasks', a.id, '任務');
+      const done = a.done !== false;
+      if (isRepeating(t)) {
+        const day = dateArg(a.date, 'date') || today;
+        if (!expandTasks([t], day, day).length) toolFail(`「${t.title}」（${repeatLabel(t)}）在 ${day} 沒有這一次`);
+        if (!!t.doneOn[day] === done) return { ok: true, summary: `「${t.title}」${dayLabel(day, today)}那次本來就${done ? '完成了' : '還沒做'}` };
+        const doneOn = { ...t.doneOn };
+        if (done) doneOn[day] = true;
+        else delete doneOn[day];
+        update('tasks', t.id, { doneOn }, { doneOn: t.doneOn });
+        remember(`${done ? '完成' : '取消完成'}「${clip(t.title, 20)}」`);
+        return { ok: true, summary: `${done ? '完成了' : '取消打勾了'}「${t.title}」${dayLabel(day, today)}那次` };
+      }
+      if (isDone(t) === done) return { ok: true, summary: `「${t.title}」本來就${done ? '完成了' : '還沒做'}` };
+      update('tasks', t.id, done ? { status: 'done', doneAt: now } : { status: 'todo', doneAt: null }, { status: t.status, doneAt: t.doneAt });
+      remember(`${done ? '完成' : '取消完成'}「${clip(t.title, 20)}」`);
+      const left = expandTasks(load('tasks'), today, today).filter((x) => !isDone(x) && x.id !== t.id).length;
+      return tidy({ ok: true, summary: `${done ? '完成了' : '取消打勾了'}「${t.title}」`, today_left: done && t.date === today ? left : '' });
+    },
+    delete_task(a) {
+      const t = findOne('tasks', a.id, '任務');
+      const { id: _id, occ: _occ, ...data } = t;
+      writes.push({ op: 'delete', col: 'tasks', id: t.id });
+      undo.push({ op: 'set', col: 'tasks', id: t.id, data: { ...data, updatedAt: now } });
+      remember(`刪除「${clip(t.title, 20)}」`);
+      return { ok: true, summary: `刪掉了「${t.title}」${isRepeating(t) ? `（${repeatLabel(t)}，整串都刪了）` : ''}；一小時內可以復原` };
+    },
+    add_expense(a) {
+      const amount = Number(a.amount);
+      if (!(amount > 0) || amount > MONEY_MAX) toolFail('amount 要是大於 0 的數字');
+      const type = a.type === 'in' ? 'in' : 'out';
+      const cats = catsOf(settings);
+      const title = textArg(a.title, 200);
+      let cat = a.category ? catByName(a.category, type, cats) : null;
+      if (a.category && !cat) toolFail(`沒有「${a.category}」這個分類；${type === 'in' ? '收入' : '支出'}的分類有：${cats.filter((c) => c.type === type).map((c) => c.name).join('、')}`);
+      if (!cat) cat = cats.find((c) => c.id === (moneyCatGuess(title, type) || fallbackCat(type)) && c.type === type) || catOf({ cat: '', type }, cats);
+      const date = dateArg(a.date, 'date') || today;
+      const value = roundMoney(Math.min(amount, MONEY_MAX), LEDGER_CURRENCY);
+      load('ledger');
+      create('ledger', { type, amount: value, currency: LEDGER_CURRENCY, cat: cat.id, title, date });
+      remember(`記帳 ${fmtMoney(value, LEDGER_CURRENCY)}`);
+      const month = date.slice(0, 7);
+      const sum = summarize(load('ledger').filter((e) => e.date.slice(0, 7) === month), LEDGER_CURRENCY, cats);
+      return tidy({
+        ok: true,
+        summary: `記了一筆${type === 'in' ? '收入' : '支出'} ${fmtMoney(value, LEDGER_CURRENCY)}：${title || cat.name}（${cat.name}${date !== today ? `，${dayLabel(date, today)}` : ''}）`,
+        month_spent: sum.out,
+        month_income: sum.in,
+        currency: LEDGER_CURRENCY,
+        budget_left: settings.budget && month === today.slice(0, 7) ? roundMoney(settings.budget - sum.out, LEDGER_CURRENCY) : '',
+      });
+    },
+    add_shopping_items(a) {
+      const cats = shopCatsOf(settings);
+      const list = Array.isArray(a.items) ? a.items.filter((x) => typeof x === 'string' && x.trim()).slice(0, 20) : [];
+      if (!list.length) toolFail('items 至少要有一樣');
+      load('shopping');
+      const added = [];
+      for (const raw of list) {
+        const p = parseShop(raw.slice(0, 200), cats);
+        if (!p.name) continue;
+        const cat = p.cat || guessShopCat(p.name, cats)?.id || 'other';
+        const id = create('shopping', { name: p.name.slice(0, 100), qty: p.qty, store: p.store, price: p.price, note: p.note, cat });
+        added.push(tidy({ id, name: p.name, qty: p.qty, store: p.store, note: p.note }));
+      }
+      if (!added.length) toolFail('看不出要買什麼，例如「牛奶 x2」');
+      remember(`購物 ${added.length} 項`);
+      return { ok: true, summary: `加進購物清單：${added.map((i) => `${i.name}${i.qty ? ` ${i.qty}` : ''}`).join('、')}`, items: added, to_buy_total: load('shopping').filter((i) => !i.done).length };
+    },
+    mark_bought(a) {
+      const it = findOne('shopping', a.id, '東西');
+      const bought = a.bought !== false;
+      if (it.done === bought) return { ok: true, summary: `「${it.name}」本來就${bought ? '買好了' : '還沒買'}` };
+      update('shopping', it.id, bought ? { done: true, doneAt: now } : { done: false, doneAt: null }, { done: it.done, doneAt: it.doneAt });
+      remember(`${bought ? '買好' : '改回還沒買'}「${clip(it.name, 20)}」`);
+      const left = load('shopping').filter((x) => !x.done && x.id !== it.id).length + (bought ? 0 : 1);
+      return { ok: true, summary: `${bought ? '買好了' : '改回還沒買'}「${it.name}」`, to_buy_left: left };
+    },
+    undo_last_change() {
+      const last = state.last;
+      if (!last || now - last.at > UNDO_FOR || !last.undo?.length) return { ok: false, summary: '沒有可以復原的（只能取消一小時內、最後一個改動）' };
+      for (const op of last.undo) writes.push(op.op === 'update' ? { ...op, data: { ...op.data, updatedAt: now } } : op);
+      state.last = null;
+      return { ok: true, summary: `已經取消：${last.label}` };
+    },
+  };
+  function runTool(name, args) {
+    const fn = Object.prototype.hasOwnProperty.call(TOOLS, name) ? TOOLS[name] : null;
+    if (!fn) toolFail(`沒有 ${name} 這個工具`);
+    return fn(args && typeof args === 'object' && !Array.isArray(args) ? args : {});
+  }
+
   return {
+    tool: runTool,
+    // 一段文字排成卡片，上面放一個標籤（AI 小幫手的回答用）
+    labelled(text, label) {
+      say(text);
+      const { title } = splitTitle(text, label);
+      setCard(textBubble(look, text, { label }), label && title !== label ? `${label}：${title}` : title);
+    },
     route,
     act,
     morning: morningCard,
@@ -2170,6 +2740,7 @@ function makeBot(ctx) {
         writes,
         state,
         ...(empty ? { empty: true } : {}),
+        ...(askAi ? { ai: askAi } : {}),
       };
     },
   };

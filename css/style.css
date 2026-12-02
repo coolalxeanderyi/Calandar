@@ -1701,3 +1701,17 @@ body.is-tl-dragging, body.is-tl-dragging * { cursor: grabbing !important; -webki
 .line-mo-sub { margin-left: 28px; color: var(--ink-2); font-size: calc(14px * var(--fs)); }
 .line-morning fieldset + .hint { margin-top: 10px; }
 .line-quota-more { margin: 2px 0 8px; }
+
+/* ---- 設定 → AI 助理 ---- */
+.ai-ways { margin: 0 0 10px; padding-left: 1.2em; }
+.ai-ways li { margin: 2px 0; }
+.ai-cf { margin: 0 0 12px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 12px; }
+.ai-cf summary { cursor: pointer; font-weight: 600; }
+.ai-cf .hint { margin: 8px 0 0; }
+.ai-part { margin: 14px 0 0; padding-top: 12px; border-top: 1px solid var(--line); }
+.ai-title { margin: 0 0 8px; font-size: calc(16px * var(--fs)); }
+.ai-steps code { font-size: .92em; word-break: break-all; }
+.ai-ask { margin: 10px 0 4px; }
+.ai-ask .label { display: block; margin-bottom: 4px; }
+.ai-answer { margin: 6px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--wash); white-space: normal; line-height: 1.6; }
+[data-connector-url] { font-family: inherit; font-size: calc(13px * var(--fs)); }
